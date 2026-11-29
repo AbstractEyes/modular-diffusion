@@ -16,7 +16,10 @@ a writer, a language model or a parser, writes the right addresses of a picture 
 needs the ``layout`` extra) and toy_collective (small engines that each learned one thing alone, served by place and
 thing addresses on the image tokens of synthetic scenes) and lineage (reads between sources of one U-Net layout: the
 latent scale, parts exchanged between two sources, the distance of their weights, a child against its parent; needs
-the ``capture`` extra).
+the ``capture`` extra) and response_screen (what the frozen Stable Diffusion 1.5 and its named modules answer with a
+caption and with the empty prompt on fixed noisy latents, every caption difference taken in float32 inside one batch
+call; module taps, reservoirs of sampled places, a matched screen of paraphrases and edits, three text encoders' reads;
+needs the ``capture`` extra).
 
 ``det=on`` (any experiment): the matrix library's fixed workspace (``determinism``) is put into the process environment
 here, before the experiment module is imported and before anything touches a card.
@@ -31,7 +34,7 @@ from .config import in_notebook
 
 EXPERIMENTS_PACKAGE = "geolip.modular_diffusion.experiments"
 EXPERIMENTS = ("time_split", "chain_reads", "content", "closed_forms", "stages", "load", "capture", "band_needs",
-               "layout_write", "toy_collective", "lineage")
+               "layout_write", "toy_collective", "lineage", "response_screen")
 
 
 def _det_value(argv: Iterable[str], overrides: dict) -> str:

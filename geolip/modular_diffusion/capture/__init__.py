@@ -17,6 +17,10 @@ asked only where its band is.
     reads       fixed probes and the reads: a band's read, the born read, the exchange test, the off-band control
     pictures    an assembly's pictures (sampled group by group, decoded) and their scores: a kernel distance, a
                 text-to-picture judge, a contact sheet
+    taps        named modules of the U-Net recorded as token rows (what a module receives and returns) and a module made
+                to return a given tensor; seeded places of a grid and seeded derangements
+    text_side   what three text encoders make of captions: the teacher's own, a causal language model (an adapter merged
+                at load) at named layers with and without a read-out suffix, a T5 encoder; ids and character offsets
 
 Conventions: steps t = 0 .. 999, larger is noisier; z_t = sqrt(a_t) x0 + sqrt(1 - a_t) eps; the teacher predicts eps.
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "modular-diffusion"
-version = "0.19.0"
+version = "0.20.0"
 description = "A flow-matching image model assembled from independently trainable units: noise-stage bodies, frequency-band members, content experts and a closed-form spectral anchor"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,6 +33,9 @@ test = ["pytest>=8.0"]
 [tool.setuptools.packages.find]
 include = ["geolip*"]
 namespaces = true
+
+[tool.setuptools.package-data]
+"geolip.modular_diffusion.experiments" = ["*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

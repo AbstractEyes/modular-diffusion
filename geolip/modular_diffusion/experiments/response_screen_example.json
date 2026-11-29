@@ -1,0 +1,25 @@
+{
+ "what": "An example of the matched screen's file (four families written for this example; their rows are placeholders). Each family is one picture's row with three written prompts read on the same noisy latent beside the empty prompt: the row's own caption (original), a paraphrase of the same meaning in other words, and an edit that uses exactly the original's words with two of them exchanged.",
+ "levels": [845, 545, 245],
+ "draws": 2,
+ "branches": ["original", "paraphrase", "edit", "empty"],
+ "groups": {"fit": 2, "final": 2},
+ "families": [
+  {"id": "pair_a", "kind": "color", "group": "fit", "row": 0,
+   "original": "A green umbrella beside an orange bicycle.",
+   "paraphrase": "Next to a bicycle that is orange stands an umbrella that is green.",
+   "edit": "An orange umbrella beside a green bicycle."},
+  {"id": "pair_b", "kind": "relation", "group": "fit", "row": 1,
+   "original": "A dog sitting on top of a wooden box.",
+   "paraphrase": "On a box made of wood, a dog is sitting.",
+   "edit": "A box sitting on top of a wooden dog."},
+  {"id": "pair_c", "kind": "color", "group": "final", "row": 2,
+   "original": "A purple vase on a gray table.",
+   "paraphrase": "On a table that is gray rests a vase that is purple.",
+   "edit": "A gray vase on a purple table."},
+  {"id": "pair_d", "kind": "relation", "group": "final", "row": 3,
+   "original": "A lamp to the left of a large clock.",
+   "paraphrase": "A large clock stands to the right of a lamp.",
+   "edit": "A clock to the left of a large lamp."}
+ ]
+}
