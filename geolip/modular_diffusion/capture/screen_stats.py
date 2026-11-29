@@ -178,79 +178,67 @@ def encode(v: Tensor, p: Tensor, active: int, steps: int = REFIT_STEPS,
     restarts whenever its last step turned uphill), started at the clipped projections. A token's small Gram matrix is read from the K x K Gram matrix of the prototypes (no row of
     the prototypes is gathered a token), and the rows are coded ``chunk`` at a time (the same numbers as all at once).
     A bucket is active on a row when its value is above 0."""
-    return encode_many(v, [p], active, steps, chunk, as_given=True)[0]
+    a = min(int(active), p.shape[0])
+    pf = p.float()
+    gpp = pf @ pf.T                                                # [K, K]
+    idx_parts, val_parts = [], []
+    for s in range(0, max(1, v.shape[0]), int(chunk)):
+        i, x = _encode_rows(v[s:s + int(chunk)], pf, gpp, a, int(steps))
+        idx_parts.append(i)
+        val_parts.append(x)
+    return torch.cat(idx_parts), torch.cat(val_parts)
+
+
+def _encode_rows(v: Tensor, pf: Tensor, gpp: Tensor, a: int, steps: int) -> Tuple[Tensor, Tensor]:
+    return _codes(v.float() @ pf.T, gpp, a, steps)
 
 
 def encode_many(v: Tensor, ps: Sequence[Tensor], active: int, steps: int = REFIT_STEPS,
-                chunk: int = CODE_CHUNK, residual: bool = False, as_given: bool = False):
-    """``encode`` against several dictionaries (the same K) at once: one product of each chunk of rows with all their
-    prototypes (one pass over the rows) and ONE refit loop for all of them (a leading dimension for the dictionaries
-    through the top-k, the Gram gather and the accelerated steps; each dictionary's numbers as when coded alone).
-    -> [(index, value)] a dictionary; with ``residual`` -> [(index, value, the squared residual of each row float32
-    [n], their total float)], taken from these codes in the same pass (no second coding): each chunk's rows rebuilt
-    from the codes, the squared differences summed by row in float32 and over the chunk in float64."""
+                chunk: int = CODE_CHUNK) -> List[Tuple[Tensor, Tensor]]:
+    """``encode`` against several dictionaries at once: one product of each chunk of rows with all their prototypes
+    (one pass over the rows), then each dictionary's codes from its own columns."""
     k = ps[0].shape[0]
     a = min(int(active), k)
-    S_ = len(ps)
-    pf = [p.float() for p in ps]
-    # [S K, C]: the prototypes joined into one block; with ``as_given`` a single dictionary is used in its own memory
-    # layout instead (the layout decides the product's rounding: ``encode`` and the residuals use it as given)
-    pall = pf[0] if (S_ == 1 and as_given) else torch.cat(pf)
-    gpp = torch.stack([q @ q.T for q in pf])                        # [S, K, K]
-    chunk = int(chunk)
-    parts = [[] for _ in ps]
-    totals = [0.0] * S_
-    for s in range(0, max(1, v.shape[0]), chunk):
-        x = v[s:s + chunk]
-        b = (x.float() @ pall.T).reshape(x.shape[0], S_, k).transpose(0, 1)   # [S, n, K]
-        idx, val = _codes(b, gpp, a, int(steps))
-        for j in range(S_):
-            if residual:
-                e = (x - dense_codes(idx[j], val[j], k) @ pf[j]) ** 2
-                totals[j] += float(e.double().sum())
-                parts[j].append((idx[j], val[j], e.sum(1)))
-            else:
-                parts[j].append((idx[j], val[j]))
-    out = []
-    for j, pj in enumerate(parts):
-        t = tuple(torch.cat([q[i] for q in pj]) for i in range(len(pj[0])))
-        out.append(t + (totals[j],) if residual else t)
-    return out
+    pall = torch.cat([p.float() for p in ps])
+    gpps = [p.float() @ p.float().T for p in ps]
+    parts: List[List[Tuple[Tensor, Tensor]]] = [[] for _ in ps]
+    for s in range(0, max(1, v.shape[0]), int(chunk)):
+        b = v[s:s + int(chunk)].float() @ pall.T
+        for j, g in enumerate(gpps):
+            parts[j].append(_codes(b[:, j * k:(j + 1) * k], g, a, int(steps)))
+    return [(torch.cat([i for i, _ in pj]), torch.cat([x for _, x in pj])) for pj in parts]
 
 
 def _codes(b_all: Tensor, gpp: Tensor, a: int, steps: int) -> Tuple[Tensor, Tensor]:
-    """(index [S, n, a], value [S, n, a]) of projections [S, n, K] against dictionaries whose Gram matrices are
-    gpp [S, K, K]."""
     c = b_all.clamp_min(0.0)
-    val, idx = torch.topk(c, a, dim=2)
-    b = torch.gather(b_all, 2, idx)
+    val, idx = torch.topk(c, a, dim=1)
+    b = torch.gather(b_all, 1, idx)
     if a == 1:
         return idx, b.clamp_min(0.0)
-    sel = torch.arange(gpp.shape[0], device=gpp.device)[:, None, None, None]
-    g = gpp[sel, idx[..., :, None], idx[..., None, :]]                # [S, n, a, a]
+    g = gpp[idx[:, :, None], idx[:, None, :]]                       # [n, a, a]
     if a == 2:
-        g12 = g[..., 0, 1]
+        g12 = g[:, 0, 1]
         det = 1.0 - g12 * g12
         safe = det > 1e-6
-        x1 = torch.where(safe, (b[..., 0] - g12 * b[..., 1]) / torch.where(safe, det, torch.ones_like(det)),
+        x1 = torch.where(safe, (b[:, 0] - g12 * b[:, 1]) / torch.where(safe, det, torch.ones_like(det)),
                          torch.zeros_like(det))
-        x2 = torch.where(safe, (b[..., 1] - g12 * b[..., 0]) / torch.where(safe, det, torch.ones_like(det)),
+        x2 = torch.where(safe, (b[:, 1] - g12 * b[:, 0]) / torch.where(safe, det, torch.ones_like(det)),
                          torch.zeros_like(det))
         both = safe & (x1 >= 0) & (x2 >= 0)
-        s1, s2 = b[..., 0].clamp_min(0.0), b[..., 1].clamp_min(0.0)
+        s1, s2 = b[:, 0].clamp_min(0.0), b[:, 1].clamp_min(0.0)
         first = s1 >= s2
         v1 = torch.where(both, x1, torch.where(first, s1, torch.zeros_like(s1)))
         v2 = torch.where(both, x2, torch.where(first, torch.zeros_like(s2), s2))
-        return idx, torch.stack([v1, v2], -1)
-    step = 1.0 / g.abs().sum(-1).amax(-1).clamp_min(1e-12)          # [S, n]
+        return idx, torch.stack([v1, v2], 1)
+    step = 1.0 / g.abs().sum(2).amax(1).clamp_min(1e-12)           # [n]
     x = val.clone()
     z = x.clone()
-    t = torch.ones(x.shape[:-1] + (1,), dtype=x.dtype, device=x.device)
+    t = torch.ones(x.shape[0], 1, dtype=x.dtype, device=x.device)
     for _ in range(int(steps)):
-        grad = (g @ z.unsqueeze(-1)).squeeze(-1) - b
-        x_new = (z - step[..., None] * grad).clamp_min(0.0)
+        grad = (g @ z.unsqueeze(2)).squeeze(2) - b
+        x_new = (z - step[:, None] * grad).clamp_min(0.0)
         # the momentum restarts for a token whenever (z - x_new) . (x_new - x) > 0 (the step turned uphill)
-        restart = ((z - x_new) * (x_new - x)).sum(-1, keepdim=True) > 0
+        restart = ((z - x_new) * (x_new - x)).sum(1, keepdim=True) > 0
         t = torch.where(restart, torch.ones_like(t), t)
         t_new = (1.0 + torch.sqrt(1.0 + 4.0 * t * t)) / 2.0
         z = x_new + ((t - 1.0) / t_new) * (x_new - x)
@@ -271,15 +259,34 @@ def dense_codes(idx: Tensor, val: Tensor, k: int) -> Tensor:
     return out.scatter_(1, idx, val.float())
 
 
-def residual_energy(v: Tensor, p: Tensor, active: int, chunk: int = CODE_CHUNK) -> float:
-    """sum over rows of || v - decode(encode(v)) ||^2 (float64 sum), ``chunk`` rows at a time."""
-    return residual_energies(v, [p], active, chunk)[0]
+def encode_residual(v: Tensor, p: Tensor, active: int, steps: int = REFIT_STEPS,
+                    chunk: int = CODE_CHUNK) -> Tuple[Tensor, Tensor, Tensor, float]:
+    """(index, value, each row's squared residual float32 [n], their total float): the codes of ``encode`` and the
+    rows rebuilt from them in the same pass, chunk by chunk, by the operations of ``encode`` (``_encode_rows``) and of
+    ``decode``: (x - dense codes @ p)^2 summed by row in float32 and over the chunk in float64, the chunks' sums added
+    in order (``residual_energy``'s total). No row is coded twice."""
+    a = min(int(active), p.shape[0])
+    k = p.shape[0]
+    pf = p.float()
+    gpp = pf @ pf.T                                                # [K, K]
+    idx_parts, val_parts, res_parts = [], [], []
+    tot = 0.0
+    for s in range(0, v.shape[0], int(chunk)):
+        x = v[s:s + int(chunk)]
+        i, c = _encode_rows(x, pf, gpp, a, int(steps))
+        e = (x - dense_codes(i, c, k) @ pf) ** 2
+        tot += float(e.double().sum())
+        idx_parts.append(i)
+        val_parts.append(c)
+        res_parts.append(e.sum(1))
+    if not idx_parts:
+        return encode(v, p, active, steps) + (torch.zeros(0, device=v.device), 0.0)
+    return torch.cat(idx_parts), torch.cat(val_parts), torch.cat(res_parts), tot
 
 
-def residual_energies(v: Tensor, ps: Sequence[Tensor], active: int, chunk: int = CODE_CHUNK) -> List[float]:
-    """``residual_energy`` of each of several dictionaries (each coded alone, so that a dictionary's residual does not
-    depend on the others' memory layout in a joined product)."""
-    return [encode_many(v, [p], active, chunk=chunk, residual=True, as_given=True)[0][3] for p in ps]
+def residual_energy(v: Tensor, p: Tensor, active: int, chunk: int = 65536) -> float:
+    """sum over rows of || v - decode(encode(v)) ||^2 (float64 sum), from ``encode_residual``."""
+    return encode_residual(v, p, active, chunk=chunk)[3]
 
 
 def variance_explained(v: Tensor, p: Tensor, active: int) -> float:
@@ -344,7 +351,7 @@ def fit_dictionary(v: Tensor, k: int, active: int, tag: str, rounds: int = 50, s
     n_st = max(1, int(starts))
     if together:
         ps = _rounds_many(v, [_start(v, k, seeded(f"{tag}/start{s}")) for s in range(n_st)], active, rounds)
-        res = residual_energies(v, ps, active)
+        res = [residual_energy(v, p, active) for p in ps]
     else:
         ps = [fit_one(v, k, active, f"{tag}/start{s}", rounds) for s in range(n_st)]
         res = [residual_energy(v, p, active) for p in ps]
@@ -422,7 +429,7 @@ def swap_step(v: Tensor, p: Tensor, active: int, tries: Optional[int] = None,
     list, receives (prototype, row, squared residual of the try, kept) of every try."""
     k = p.shape[0]
     tries = k if tries is None else int(tries)
-    idx, val, res, cur = encode_many(v, [p], active, residual=True, as_given=True)[0]
+    idx, val, res, cur = encode_residual(v, p, active)
     kept, j, ranked, worst, misses = 0, 0, None, None, 0
     for _ in range(tries):
         if ranked is None:                 # idx, val, res: the codes of the current prototypes
@@ -439,7 +446,7 @@ def swap_step(v: Tensor, p: Tensor, active: int, tries: Optional[int] = None,
         trial = p.clone()
         trial[worst] = v[int(ranked[j])]
         trial = _rounds(v, trial, active, rounds)
-        ti, tv, tr, r = encode_many(v, [trial], active, residual=True, as_given=True)[0]
+        ti, tv, tr, r = encode_residual(v, trial, active)
         keep = r < cur * (1.0 - float(rel_tol))
         if log is not None:
             log.append((worst, int(ranked[j]), r, keep))

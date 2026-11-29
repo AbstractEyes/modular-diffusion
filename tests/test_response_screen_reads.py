@@ -935,10 +935,35 @@ def test_4_the_donor_patch_is_cut_from_the_donors_rebuilt_z_t(ran, capture):
         assert torch.equal(got[i], z[:, y * ph:(y + 1) * ph, x * pw:(x + 1) * pw].reshape(-1))
 
 
-def test_timing_prints_the_projected_total(capture, tmp_path):
+def test_timing_prints_the_projected_total(capture, tmp_path, monkeypatch):
+    calls = []
+    real = S.fit_dictionary
+
+    def spy(v, k, a, tag, rounds=50, **kw):
+        calls.append((k, a, tag))
+        return real(v, k, a, tag, rounds, **kw)
+
+    monkeypatch.setattr(S, "fit_dictionary", spy)
     r = RR.main(variant="timing", capture=capture, out=str(tmp_path / "t"), **READS)
     assert r["projected_minutes"] >= 0 and all(v > 0 for v in r["seconds"].values())
     assert r["fits"]["dictionary"] > 0 and r["fits"]["logistic"] > 0
+    # the fits timed are the timing sizes of the grid, under their own tags
+    grid = [tuple(int(x) for x in s.split("x")) for s in r["dictionary_seconds_by_size"]]
+    sizes = RR.timing_sizes(grid)
+    assert [f"{k}x{a}" for k, a in sizes] == list(r["dictionary_seconds_timed"])
+    assert {(k, a) for k, a, t in calls} == set(sizes)
+    assert all(t.endswith(f"/timing/{k}x{a}") for k, a, t in calls)
+    # the charges and the projection follow from the timed fits; the fit counts add up
+    timed = {tuple(int(x) for x in s.split("x")): sec for s, sec in r["dictionary_seconds_timed"].items()}
+    per, total = RR.project_dictionary_seconds(grid, timed, r["dictionary_fits"])
+    assert {f"{k}x{a}": s for (k, a), s in per.items()} == r["dictionary_seconds_by_size"]
+    assert r["seconds"]["dictionary_projected"] == total
+    f = r["dictionary_fits"]
+    assert r["fits"]["dictionary"] == (f["per_size_of_the_grid"] * len(grid) + f["at_the_locked_size"] +
+                                       f["at_the_locked_K_with_one_active"])
+    n = int(READS.get("null_draws", RR.DEFAULTS["null_draws"]))
+    per_tt = f["per_size_of_the_grid"] // int(READS.get("folds", RR.DEFAULTS["folds"]))
+    assert f["at_the_locked_size"] == per_tt * (3 + 3 * n) and f["at_the_locked_K_with_one_active"] == per_tt * (3 + 2 * n)
     log = open(os.path.join(str(tmp_path / "t"), "log.txt"), encoding="utf-8").read()
     assert "projected" in log
 
@@ -957,47 +982,38 @@ def _close(n, d, k, g):
     return v, p
 
 
-def test_all_starts_in_one_refit_loop_equal_one_after_another():
-    """Four dictionaries coded in ONE loop (a leading dimension for the dictionaries) against each coded alone: the
-    same indices and values and residuals, bit for bit on the CPU."""
-    g = torch.Generator().manual_seed(21)
-    v = torch.nn.functional.normalize(torch.randn(2000, 24, generator=g), dim=1)
-    ps = [torch.nn.functional.normalize(torch.randn(16, 24, generator=g), dim=1) for _ in range(4)]
-    for a in (1, 2, 4, 8):
-        many = S.encode_many(v, ps, a, residual=True)
-        for p, (i, x, r, t) in zip(ps, many):
-            i1, x1, r1, t1 = S.encode_many(v, [p], a, residual=True)[0]
-            assert torch.equal(i, i1) and torch.equal(x, x1) and torch.equal(r, r1) and t == t1
+def _residual_written_out(v, p, a, chunk):
+    """The residual as it was taken before the helper: each chunk of rows coded by ``encode``, rebuilt by ``decode``,
+    the float32 squares summed in float64 over the chunk, the chunks added in order."""
+    tot = 0.0
+    for s in range(0, v.shape[0], chunk):
+        x = v[s:s + chunk]
+        i, c = S.encode(x, p, a)
+        tot += float(((x - S.decode(i, c, p)) ** 2).double().sum())
+    return tot
 
 
-def test_coding_in_chunks_equals_coding_at_once_for_several_dictionaries():
-    g = torch.Generator().manual_seed(22)
-    v = torch.nn.functional.normalize(torch.randn(1000, 12, generator=g), dim=1)
-    ps = [torch.nn.functional.normalize(torch.randn(8, 12, generator=g), dim=1) for _ in range(3)]
-    for a in (1, 2, 5):
-        at_once = S.encode_many(v, ps, a, chunk=1000, residual=True)
-        chunked = S.encode_many(v, ps, a, chunk=97, residual=True)
-        for x, y in zip(at_once, chunked):               # the product's blocking may round differently by chunk
-            assert torch.equal(x[0], y[0])
-            assert float((x[1] - y[1]).abs().max()) <= 1e-6 and float((x[2] - y[2]).abs().max()) <= 1e-6
-            assert abs(x[3] - y[3]) <= 1e-9 * max(1.0, x[3])
-
-
-def test_the_residual_from_the_codes_in_hand_equals_a_second_coding():
-    """The residual taken from the codes of the same pass equals the earlier form (code the rows again, rebuild,
-    float32 squares summed in float64 by chunk), bit for bit, on random and on close-together prototypes."""
+def test_the_residual_from_the_codes_in_hand_equals_encode_and_the_old_residual():
+    """``encode_residual`` against ``encode`` followed by the residual written out, bit for bit: the indices, the
+    values, each row's squared residual and the total, at 1, 2, 4 and 8 active, on random and on close-together
+    prototypes (also in a transposed memory layout), with a chunk smaller than the rows and with the default one."""
     g = torch.Generator().manual_seed(23)
-    for kind in ("random", "close"):
-        if kind == "random":
+    for kind in ("random", "close", "transposed"):
+        if kind == "close":
+            v, p = _close(3000, 32, 16, g)
+        else:
             p = torch.nn.functional.normalize(torch.randn(16, 32, generator=g), dim=1)
             v = torch.nn.functional.normalize(torch.randn(3000, 32, generator=g), dim=1)
-        else:
-            v, p = _close(3000, 32, 16, g)
+            if kind == "transposed":
+                p = p.T.contiguous().T
         for a in (1, 2, 4, 8):
-            i, x = S.encode(v, p, a)
-            earlier = float(((v - S.decode(i, x, p)) ** 2).double().sum())
-            assert S.residual_energy(v, p, a) == earlier, (kind, a)
-            assert torch.equal(S.encode_many(v, [p], a, residual=True)[0][2], ((v - S.decode(i, x, p)) ** 2).sum(1))
+            for chunk in (700, S.CODE_CHUNK):
+                i, c, r, t = S.encode_residual(v, p, a, chunk=chunk)
+                i0, c0 = S.encode(v, p, a, chunk=chunk)
+                assert torch.equal(i, i0) and torch.equal(c, c0), (kind, a, chunk)
+                assert torch.equal(r, ((v - S.decode(i0, c0, p, chunk=chunk)) ** 2).sum(1)), (kind, a, chunk)
+                assert t == _residual_written_out(v, p, a, chunk), (kind, a, chunk)
+            assert S.residual_energy(v, p, a) == _residual_written_out(v, p, a, 65536)
 
 
 def _start_reference(v, k, g):
@@ -1173,12 +1189,46 @@ def test_a_failed_stability_with_several_active_is_not_worded_as_no_buckets():
                  "t", "x")["verdicts"]
     assert any(STABLE_BAR_NOT_MET in x and "empty-prompt" in x for x in v)
     assert any(x.endswith("the caption difference: no buckets at this size") for x in v)
+    # a passing target beside an unstable one is named, in both orders
+    v = verdicts({"b": {"e": _b_row("t", "empty", True, True, 2), "d": _b_row("t", "diff", True, False, 2)}},
+                 "t", "x")["verdicts"]
+    assert "read b at the fixed tap, the empty-prompt response: buckets pass" in v
+    assert any(STABLE_BAR_NOT_MET in x and "caption difference" in x for x in v)
+    v = verdicts({"b": {"e": _b_row("t", "empty", True, False, 2), "d": _b_row("t", "diff", True, True, 2)}},
+                 "t", "x")["verdicts"]
+    assert "read b at the fixed tap, the caption difference: buckets pass" in v
+    assert any(STABLE_BAR_NOT_MET in x and "empty-prompt" in x for x in v)
+    # every one of the nine combinations names both targets
+    kinds = {"pass": (True, True), "plain fail": (False, False), "unstable": (True, False)}
+    for ke, (ve_e, st_e) in kinds.items():
+        for kd, (ve_d, st_d) in kinds.items():
+            v = verdicts({"b": {"e": _b_row("t", "empty", ve_e, st_e, 2), "d": _b_row("t", "diff", ve_d, st_d, 2)}},
+                         "t", "x")["verdicts"]
+            text = " | ".join(v)
+            assert "empty-prompt" in text and "caption difference" in text, (ke, kd, v)
+            if "plain fail" in (ke, kd):
+                assert "no buckets" in text or "do not pass" in text, (ke, kd, v)
+            else:
+                assert "no buckets" not in text and "do not pass" not in text, (ke, kd, v)
 
 
-def test_the_projection_of_a_fit_by_size():
-    small, large = (4, 1), (64, 8)
-    assert RR.dictionary_seconds(small, small, 1.0, large, 10.0) == 1.0
-    assert RR.dictionary_seconds(large, small, 1.0, large, 10.0) == 10.0
-    mid = RR.dictionary_seconds((16, 4), small, 1.0, large, 10.0)
-    assert 1.0 < mid < 10.0
-    assert RR.dictionary_seconds((128, 8), small, 1.0, large, 10.0) == 10.0          # capped at the largest's
+def test_the_timing_sizes_and_the_charge_of_every_size():
+    grid = [(8, 1), (8, 2), (16, 1), (16, 4), (32, 8)]
+    assert RR.timing_sizes(grid) == [(8, 2), (8, 8), (16, 2), (16, 8), (32, 2), (32, 8)]
+    timed = {(8, 2): 0.3, (8, 8): 9.0, (16, 2): 0.4, (16, 8): 12.0, (32, 2): 0.6, (32, 8): 20.0}
+    fits = {"per_size_of_the_grid": 10, "at_the_locked_size": 7, "at_the_locked_K_with_one_active": 5}
+    per, total = RR.project_dictionary_seconds(grid, timed, fits)
+    # each grid size is charged the timed fit of its own K in its own class
+    assert per == {(8, 1): 0.3, (8, 2): 0.3, (16, 1): 0.4, (16, 4): 12.0, (32, 8): 20.0}
+    hand = 10 * (0.3 + 0.3 + 0.4 + 12.0 + 20.0) + 7 * 20.0 + 5 * 0.6
+    assert abs(total - hand) < 1e-9
+    # only closed-form sizes: the one-active locked fits at the largest closed-form fit, which is the largest of all
+    g2 = [(8, 1), (16, 2)]
+    assert RR.timing_sizes(g2) == [(8, 2), (16, 2)]
+    per2, total2 = RR.project_dictionary_seconds(g2, {(8, 2): 0.3, (16, 2): 0.4}, fits)
+    assert per2 == {(8, 1): 0.3, (16, 2): 0.4} and abs(total2 - (10 * 0.7 + 7 * 0.4 + 5 * 0.4)) < 1e-9
+    # only iterative sizes: no closed-form fit is timed, the one-active fits at the largest of all
+    g3 = [(8, 4), (16, 3)]
+    assert RR.timing_sizes(g3) == [(8, 4), (16, 4)]
+    per3, total3 = RR.project_dictionary_seconds(g3, {(8, 4): 9.0, (16, 4): 12.0}, fits)
+    assert per3 == {(8, 4): 9.0, (16, 3): 12.0} and abs(total3 - (10 * 21.0 + 7 * 12.0 + 5 * 12.0)) < 1e-9

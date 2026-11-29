@@ -130,8 +130,9 @@ result: what explains the responses step by step (level, place, the module's inp
 buckets (against a Gaussian of the same mean and covariance fitted at the same locked size), how well each text side
 predicts the caption difference, binding as geometry on the matched screen, the noise stages, and what a sampler has
 against the buckets. Every pass or fail against a control uses one integer rule: with c the draws at or above the
-observed value, a read passes when 20 (1 + c) <= draws + 1. `variant=timing` times one fit of each kind and projects
-the job's minutes.
+observed value, a read passes when 20 (1 + c) <= draws + 1. `variant=timing` times one fit of each kind (the dictionary at
+every K of the grid, with a closed-form and with an iterative active count) and projects the job's minutes: a reference
+built from timed fits, not a bound.
 
 An engine's numbers are float32; the teacher may be kept in half precision on a card (every part casts its inputs to
 its own precision and answers in the latents'). `tests/test_capture_cuda.py` runs the reads, the measurements, the
