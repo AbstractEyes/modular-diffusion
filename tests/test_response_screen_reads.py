@@ -225,8 +225,11 @@ def test_1_the_null_is_fitted_at_the_locked_size():
         SR.b_read(y[:300], y[300:], torch.arange(300) // 10, 30, locked, 5, "null", rounds=10)
     finally:
         S.fit_dictionary = real
-    null = [c for c in calls if "/null" in c[2]]
+    null = [c for c in calls if "/null" in c[2] and "one_active" not in c[2]]
     assert len(null) == 5 * 3 and all((k, a) == (4, 2) for k, a, _ in null)
+    # the one-active stability diagnostic: the two halves of every replicate at the locked K with one active
+    one = [c for c in calls if "/null" in c[2] and "stability_one_active" in c[2]]
+    assert len(one) == 5 * 2 and all((k, a) == (4, 1) for k, a, _ in one)
 
 
 # ------------------------------------------------------------------ 2: read (a)
@@ -944,3 +947,238 @@ def test_words_of_a_caption():
     ws, dropped = RR.caption_words("A Cat, sitting… on the “mat”!  " + "x" * 129)
     assert ws == ["a", "cat", "sitting", "on", "the", "mat"] and dropped == 1
     assert RR.caption_words("ﬁne")[0] == ["fine"]                   # NFKC
+
+
+# ------------------------------------------------------------------ the dictionary's speed: the same numbers
+def _close(n, d, k, g):
+    u = torch.nn.functional.normalize(torch.randn(1, d, generator=g), dim=1)
+    p = torch.nn.functional.normalize(u + 0.2 * torch.randn(k, d, generator=g), dim=1)
+    v = torch.nn.functional.normalize(torch.rand(n, k, generator=g) @ p + 0.05 * torch.randn(n, d, generator=g), dim=1)
+    return v, p
+
+
+def test_all_starts_in_one_refit_loop_equal_one_after_another():
+    """Four dictionaries coded in ONE loop (a leading dimension for the dictionaries) against each coded alone: the
+    same indices and values and residuals, bit for bit on the CPU."""
+    g = torch.Generator().manual_seed(21)
+    v = torch.nn.functional.normalize(torch.randn(2000, 24, generator=g), dim=1)
+    ps = [torch.nn.functional.normalize(torch.randn(16, 24, generator=g), dim=1) for _ in range(4)]
+    for a in (1, 2, 4, 8):
+        many = S.encode_many(v, ps, a, residual=True)
+        for p, (i, x, r, t) in zip(ps, many):
+            i1, x1, r1, t1 = S.encode_many(v, [p], a, residual=True)[0]
+            assert torch.equal(i, i1) and torch.equal(x, x1) and torch.equal(r, r1) and t == t1
+
+
+def test_coding_in_chunks_equals_coding_at_once_for_several_dictionaries():
+    g = torch.Generator().manual_seed(22)
+    v = torch.nn.functional.normalize(torch.randn(1000, 12, generator=g), dim=1)
+    ps = [torch.nn.functional.normalize(torch.randn(8, 12, generator=g), dim=1) for _ in range(3)]
+    for a in (1, 2, 5):
+        at_once = S.encode_many(v, ps, a, chunk=1000, residual=True)
+        chunked = S.encode_many(v, ps, a, chunk=97, residual=True)
+        for x, y in zip(at_once, chunked):               # the product's blocking may round differently by chunk
+            assert torch.equal(x[0], y[0])
+            assert float((x[1] - y[1]).abs().max()) <= 1e-6 and float((x[2] - y[2]).abs().max()) <= 1e-6
+            assert abs(x[3] - y[3]) <= 1e-9 * max(1.0, x[3])
+
+
+def test_the_residual_from_the_codes_in_hand_equals_a_second_coding():
+    """The residual taken from the codes of the same pass equals the earlier form (code the rows again, rebuild,
+    float32 squares summed in float64 by chunk), bit for bit, on random and on close-together prototypes."""
+    g = torch.Generator().manual_seed(23)
+    for kind in ("random", "close"):
+        if kind == "random":
+            p = torch.nn.functional.normalize(torch.randn(16, 32, generator=g), dim=1)
+            v = torch.nn.functional.normalize(torch.randn(3000, 32, generator=g), dim=1)
+        else:
+            v, p = _close(3000, 32, 16, g)
+        for a in (1, 2, 4, 8):
+            i, x = S.encode(v, p, a)
+            earlier = float(((v - S.decode(i, x, p)) ** 2).double().sum())
+            assert S.residual_energy(v, p, a) == earlier, (kind, a)
+            assert torch.equal(S.encode_many(v, [p], a, residual=True)[0][2], ((v - S.decode(i, x, p)) ** 2).sum(1))
+
+
+def _start_reference(v, k, g):
+    """The seeding with every distance moved to the CPU before it is used (the earlier form of ``_start``)."""
+    def sq(rows):
+        return ((v.float() * v.float()).sum(1)[None] - 2 * rows.float() @ v.float().T +
+                (rows.float() * rows.float()).sum(1)[:, None]).clamp_min(0.0).double().cpu()
+    n = v.shape[0]
+    tries = 2 + int(math.log(int(k))) if int(k) > 1 else 1
+    first = int(torch.randint(n, (1,), generator=g))
+    chosen = [first]
+    d2 = sq(v[first:first + 1])[0]
+    for _ in range(1, int(k)):
+        w = d2.clamp_min(0.0)
+        if float(w.sum()) <= 0:
+            cand = torch.randint(n, (tries,), generator=g)
+        else:
+            cand = torch.multinomial(w / w.sum(), tries, replacement=True, generator=g)
+        dc = torch.minimum(d2[None], sq(v[cand]))
+        best = int(torch.argmin(dc.sum(1)))
+        chosen.append(int(cand[best]))
+        d2 = dc[best]
+    return v[torch.tensor(chosen)].clone()
+
+
+def test_the_seeding_chooses_the_same_rows_as_its_earlier_form():
+    g = torch.Generator().manual_seed(24)
+    v = torch.nn.functional.normalize(torch.randn(5000, 32, generator=g), dim=1)
+    for k in (1, 8, 16, 64):
+        assert torch.equal(S._start(v, k, seeded(f"s/{k}")), _start_reference(v, k, seeded(f"s/{k}")))
+
+
+def test_the_hoisted_picture_product_gives_the_same_newton_step():
+    """The picture route with the product of the picture rows computed once a fit: the step is bit-equal to the one
+    computing it inside, and the whole fit agrees with the plain float64 solve."""
+    g = torch.Generator().manual_seed(25)
+    n, npic = 400, 20
+    pic = torch.arange(n) % npic
+    xt = torch.cat([torch.ones(n, 1), torch.randn(n, 4, generator=g)], 1)
+    xp = torch.randn(npic, 40, generator=g)
+    d = torch.rand(n, generator=g).double() * 0.25
+    gt, gp = torch.randn(5, generator=g).double(), torch.randn(40, generator=g).double()
+    a = S.solve_newton(xt, xp, pic, d, gt, gp, 0.01, 1, n, "pictures")
+    b = S.solve_newton(xt, xp, pic, d, gt, gp, 0.01, 1, n, "pictures", xp.double() @ xp.double().T)
+    assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
+    y = (torch.rand(n, 3, generator=g) < 0.3).float()
+    m1 = S.fit_logistic(xt, y, 0.01, xp, pic, route="pictures")
+    m2 = S.fit_logistic(xt, y, 0.01, xp, pic, route="float64")
+    assert float((m1.wt - m2.wt).abs().max()) < 1e-8 and float((m1.wp - m2.wp).abs().max()) < 1e-8
+
+
+# ------------------------------------------------------------------ the swap step's policy as parameters
+def _swap_reference(v, p, active, rounds=S.SWAP_ROUNDS):
+    """The swap step's decisions written out with the rows rebuilt (K tries, kept when lower at all, no early end)."""
+    def sq(q):                                     # the squared differences of the rebuilt rows [n, C] (float32)
+        i, x = S.encode(v, q, active)
+        return (v - S.decode(i, x, q)) ** 2
+
+    def total(q):
+        return sq(q).sum(1)
+
+    def energy(q):                                 # summed in float64 over every entry (one chunk: n < 65,536)
+        return float(sq(q).double().sum())
+    k = p.shape[0]
+    cur = energy(p)
+    out, j, ranked, worst = [], 0, None, None
+    for _ in range(k):
+        if ranked is None:
+            i, x = S.encode(v, p, active)
+            cost = torch.zeros(k, dtype=torch.float64).index_add_(0, i.reshape(-1), (x.double() ** 2).reshape(-1))
+            worst = int(torch.argsort(cost, stable=True)[0])
+            far = (v @ p.T).amax(1) < 0.99
+            res = torch.where(far, total(p), torch.full((v.shape[0],), -1.0))
+            ranked = torch.sort(res, descending=True, stable=True).indices[:int(far.sum())]
+            j = 0
+        if j >= ranked.numel():
+            break
+        trial = p.clone()
+        trial[worst] = v[int(ranked[j])]
+        trial = S._rounds(v, trial, active, rounds)
+        r = energy(trial)
+        out.append((worst, int(ranked[j]), r < cur))
+        if r < cur:
+            p, cur, ranked = trial, r, None
+        else:
+            j += 1
+    return out
+
+
+def test_the_swap_steps_defaults_make_the_same_decisions_and_its_parameters_change_them():
+    """The defaults (K tries, no early end, rel_tol 0) give the same sequence of decisions as the step written out
+    with rebuilt rows; ``max_misses`` = 3 ends the step after three consecutive tries not kept (a kept swap resets the
+    count); ``rel_tol`` refuses the tiny drops; ``fit_dictionary`` passes the parameters through."""
+    g = torch.Generator().manual_seed(26)
+    c = torch.nn.functional.normalize(torch.randn(8, 16, generator=g), dim=1)
+    v = torch.nn.functional.normalize(c[torch.arange(2400) % 8] + 0.05 * torch.randn(2400, 16, generator=g), dim=1)
+    w = torch.nn.functional.normalize(torch.stack([c[0] + 0.05 * c[1], c[0] - 0.05 * c[1]] + list(c[1:7])), dim=1)
+    vs = torch.nn.functional.normalize(torch.randn(2000, 16, generator=g), dim=1)       # structureless rows
+    ps = S.fit_dictionary(vs, 8, 2, "plain", 20, swap=False)
+    for x, q, a in ((v, w, 1), (vs, ps, 2)):
+        log: list = []
+        S.swap_step(x, q, a, log=log)
+        assert [(t[0], t[1], t[3]) for t in log] == _swap_reference(x, q, a)
+    # rel_tol: a try is kept only when its drop is at least rel_tol of the current residual
+    log: list = []
+    S.swap_step(v, w, 1, log=log)
+    cur0 = S.residual_energy(v, w, 1)
+    first = next(t for t in log if t[3])
+    assert log.index(first) == 0                    # the first try is kept here
+    drop = 1.0 - first[2] / cur0
+    for tol, kept_first in ((drop * 0.5, True), (min(1.0, drop * 1.5), False), (1.0, False)):
+        lt: list = []
+        S.swap_step(v, w, 1, log=lt, rel_tol=tol)
+        assert lt[0][:3] == first[:3] and lt[0][3] is kept_first
+    nothing: list = []
+    assert S.swap_step(v, w, 1, log=nothing, rel_tol=1.0)[1] == 0 and len(nothing) == 8
+    # max_misses = 3: no run of misses longer than 3, and the step stops at the third consecutive one
+    p0 = S.fit_dictionary(v, 8, 1, "early", 30, swap=False)
+    for x, q, a in ((v, w, 1), (v, p0, 1), (vs, ps, 2)):
+        log3: list = []
+        S.swap_step(x, q, a, log=log3, max_misses=3)
+        run = longest = 0
+        for t in log3:
+            run = 0 if t[3] else run + 1
+            longest = max(longest, run)
+        assert longest <= 3
+        full: list = []
+        S.swap_step(x, q, a, log=full)
+        assert full[:len(log3)] == log3
+        assert len(log3) == len(full) or (longest == 3 and not log3[-1][3])
+    # passed through fit_dictionary
+    calls = []
+    real = S.swap_step
+
+    def spy(*args, **kw):
+        calls.append(kw)
+        return real(*args, **kw)
+
+    S.swap_step = spy
+    try:
+        S.fit_dictionary(v, 8, 1, "through", 5)
+        S.fit_dictionary(v, 8, 1, "through", 5, swap_tries=4, swap_max_misses=2, swap_rel_tol=1e-4)
+    finally:
+        S.swap_step = real
+    assert calls[0] == {"tries": None, "max_misses": None, "rel_tol": 0.0}
+    assert calls[1] == {"tries": 4, "max_misses": 2, "rel_tol": 1e-4}
+
+
+# ------------------------------------------------------------------ read (b): the wording of a failed stability
+def _b_row(tap, target, ve, st, active):
+    return {"tap": tap, "target": target, "result": {
+        "variance_explained": {"passes": ve}, "stability": {"passes": st}, "active": active,
+        "buckets_exist": bool(ve and st)}}
+
+
+def test_a_failed_stability_with_several_active_is_not_worded_as_no_buckets():
+    from geolip.modular_diffusion.experiments.response_screen_reads import STABLE_BAR_NOT_MET, verdicts
+    # the variance bar passes, the stability bar fails, two active: the stable-dictionary sentence, never "no buckets"
+    v = verdicts({"b": {"e": _b_row("t", "empty", True, False, 2), "d": _b_row("t", "diff", True, False, 4)}},
+                 "t", "x")["verdicts"]
+    assert sum(STABLE_BAR_NOT_MET in x for x in v) == 2 and not any("no buckets" in x for x in v)
+    # one active: the stability failing is the plain verdict
+    v = verdicts({"b": {"e": _b_row("t", "empty", True, False, 1), "d": _b_row("t", "diff", False, False, 1)}},
+                 "t", "x")["verdicts"]
+    assert any("no buckets at this size for the empty-prompt response nor" in x for x in v)
+    assert not any(STABLE_BAR_NOT_MET in x for x in v)
+    # the variance bar failing at two active: no buckets, as before
+    v = verdicts({"b": {"e": _b_row("t", "empty", True, True, 2), "d": _b_row("t", "diff", False, False, 2)}},
+                 "t", "x")["verdicts"]
+    assert any("the caption difference formed no buckets" in x for x in v)
+    # mixed: one stable-bar sentence and one plain row
+    v = verdicts({"b": {"e": _b_row("t", "empty", True, False, 2), "d": _b_row("t", "diff", False, False, 2)}},
+                 "t", "x")["verdicts"]
+    assert any(STABLE_BAR_NOT_MET in x and "empty-prompt" in x for x in v)
+    assert any(x.endswith("the caption difference: no buckets at this size") for x in v)
+
+
+def test_the_projection_of_a_fit_by_size():
+    small, large = (4, 1), (64, 8)
+    assert RR.dictionary_seconds(small, small, 1.0, large, 10.0) == 1.0
+    assert RR.dictionary_seconds(large, small, 1.0, large, 10.0) == 10.0
+    mid = RR.dictionary_seconds((16, 4), small, 1.0, large, 10.0)
+    assert 1.0 < mid < 10.0
+    assert RR.dictionary_seconds((128, 8), small, 1.0, large, 10.0) == 10.0          # capped at the largest's

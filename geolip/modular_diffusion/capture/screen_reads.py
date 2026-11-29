@@ -606,6 +606,10 @@ def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, lock
     in_a = first[pic_read[kept_r]]
     va, vb = vr[in_a], vr[~in_a]
     stab = _two_halves(va, vb, k, a, f"{tag}/stability", rounds)
+    # a diagnostic beside the stability: the same two halves fitted with ONE active bucket at the locked K (with one
+    # active the best fit is closer to unique, so a failed stability at two or more active can be told apart from
+    # prototypes that do not repeat at all); it decides nothing
+    stab1 = _two_halves(va, vb, k, 1, f"{tag}/stability_one_active", rounds) if a > 1 else None
     lift = _lift_agreement(va, vb, p, a)
     u = S.principal_directions(vf)
     pca = {"K": S.principal_explained(vr, u, k), "active": S.principal_explained(vr, u, a)}
@@ -618,7 +622,7 @@ def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, lock
     use = S.usage(idx_f, val_f, k)
     # the Gaussian reference
     gauss = S.Gaussian(y_fit)
-    null_ve, null_stab, null_lift, null_starts = [], [], [], []
+    null_ve, null_stab, null_lift, null_starts, null_stab1 = [], [], [], [], []
     for r in range(int(null_draws)):
         gf = gauss.draw(y_fit.shape[0], f"{tag}/null{r}/fit")
         gr = gauss.draw(y_read.shape[0], f"{tag}/null{r}/read")
@@ -633,6 +637,9 @@ def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, lock
         cut[torch.randperm(gvr.shape[0], generator=seeded(f"{tag}/null{r}/cut"))[:int(in_a.sum())].to(gvr.device)] = True
         s = _two_halves(gvr[cut], gvr[~cut], k, a, f"{tag}/null{r}/stability", rounds)
         null_stab.append(s if s is not None else float("nan"))
+        if a > 1:
+            s1 = _two_halves(gvr[cut], gvr[~cut], k, 1, f"{tag}/null{r}/stability_one_active", rounds)
+            null_stab1.append(s1 if s1 is not None else float("nan"))
         li = _lift_agreement(gvr[cut], gvr[~cut], gp, a)
         null_lift.append(li if li is not None else float("nan"))
     ve_c = S.against(ve, null_ve)
@@ -645,6 +652,12 @@ def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, lock
            "one_active_diagnostic": {"variance_explained_one_active": one, "variance_explained_chosen": ve,
                                      "label": "at the chosen K, one active bucket beside the chosen count; more active "
                                               "buckets can always rebuild more"},
+           "stability_one_active_diagnostic": (
+               dict(S.against(stab1 if stab1 is not None else float("nan"), null_stab1),
+                    label="a diagnostic; it decides nothing: the two-halves stability with ONE active bucket at the "
+                          "locked K, for the data and every Gaussian replicate")
+               if a > 1 else {"observed": None, "note": "the locked size has one active bucket: the stability above "
+                                                        "is this row"}),
            "coactivation_agreement": (S.against(lift, null_lift) if lift is not None else
                                       {"observed": None, "note": "not defined with one active bucket"}),
            "balance": S.balance(use), "mean_active_count": float((val_f > 0).sum(1).double().mean()),

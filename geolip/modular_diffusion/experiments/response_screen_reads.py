@@ -1163,9 +1163,10 @@ class Job:
 
     # ---------------------------------------------------------- the timing variant
     def timing(self) -> dict:
-        """One dictionary fit (the grid's largest size), one ridge fit (the stream step at one level) and one logistic
-        fit (the patch model at one penalty for every bucket) timed on the device on the fit half of the fixed tap,
-        and the projected minutes of the whole job from the fits counted."""
+        """One dictionary fit of the grid's largest size and one of its smallest, one ridge fit (the stream step at one
+        level) and one logistic fit (the patch model at one penalty for every bucket) timed on the device on the fit
+        half of the fixed tap, and the projected minutes of the whole job from the fits counted, the dictionary fits
+        by the grid's own mix of sizes (``dictionary_seconds``): an upper estimate (``PROJECTION_NOTE``)."""
         tap = self.cap.fixed_tap if self.cap.fixed_tap in self.taps else self.taps[0]
         sync = torch.cuda.synchronize if self.dev.type == "cuda" else (lambda: None)
         ts = _to(tap_tokens(self.cap, tap, "fit", ["response_empty", "input_empty", "noisy_patch"],
@@ -1187,6 +1188,9 @@ class Job:
         holder = {}
         t_dict = timed(lambda: holder.__setitem__("p", S.fit_dictionary(v, k, act, f"{self.tag}/timing",
                                                                          int(self.a["rounds"]))))
+        k0, act0 = min(self.grid)
+        t_small = t_dict if (k0, act0) == (k, act) else timed(
+            lambda: S.fit_dictionary(v, k0, act0, f"{self.tag}/timing_small", int(self.a["rounds"])))
         lv = ts["level"] == 0
         t_ridge = timed(lambda: S.RidgePath(S.Scaling.fit(ts["input_empty"][lv]).apply(ts["input_empty"][lv]),
                                             ts["response_empty"][lv]).weights(1.0))
@@ -1207,18 +1211,27 @@ class Job:
             t_log_text = timed(lambda: S.fit_logistic(xt, yk, 1e-3, xs, sub["pic"], steps=int(self.a["newton_steps"]),
                                                       tol=float(self.a["newton_tol"]), route=self.a["newton_route"]))
         counts = self.work()
-        minutes = (counts["dictionary"] * t_dict + counts["ridge"] * t_ridge + counts["logistic"] * t_log +
+        per_size = {sz: dictionary_seconds(sz, (k0, act0), t_small, (k, act), t_dict) for sz in self.grid}
+        t_grid = sum(per_size.values())
+        dict_seconds = (self.fits_by_size["per_size_of_the_grid"] * t_grid +
+                        self.fits_by_size["at_the_locked_size"] * t_dict)
+        minutes = (dict_seconds + counts["ridge"] * t_ridge + counts["logistic"] * t_log +
                    counts["logistic_text"] * t_log_text) / 60
         result = {"experiment": EXPERIMENT, "variant": "timing", "version": __version__, "device": str(self.dev),
-                  "tap": tap, "tokens": int(v.shape[0]), "seconds": {"dictionary": t_dict, "ridge": t_ridge,
-                                                                     "logistic": t_log, "logistic_text": t_log_text},
-                  "dictionary_size": [k, act], "fits": counts, "projected_minutes": minutes}
+                  "tap": tap, "tokens": int(v.shape[0]),
+                  "seconds": {"dictionary": t_dict, "dictionary_smallest": t_small, "ridge": t_ridge,
+                              "logistic": t_log, "logistic_text": t_log_text},
+                  "dictionary_size": [k, act], "dictionary_size_smallest": [k0, act0],
+                  "dictionary_seconds_by_size": {f"{a}x{b}": s for (a, b), s in per_size.items()},
+                  "fits": counts, "dictionary_fits": dict(self.fits_by_size), "projected_minutes": minutes,
+                  "projection_note": PROJECTION_NOTE}
         self.log(f"timing on {self.dev}: one dictionary fit ({k} x {act}, {int(self.a['rounds'])} rounds, "
-                 f"{v.shape[0]:,} tokens) {t_dict:.3g} s; one ridge fit {t_ridge:.3g} s; one logistic fit "
+                 f"{v.shape[0]:,} tokens) {t_dict:.3g} s, of the smallest size ({k0} x {act0}) {t_small:.3g} s; "
+                 f"one ridge fit {t_ridge:.3g} s; one logistic fit "
                  f"({int(yk.shape[1])} buckets) {t_log:.3g} s, with a text state {t_log_text:.3g} s")
         self.log(f"the job counted: {counts['dictionary']:,} dictionary fits, {counts['ridge']:,} ridge fits, "
                  f"{counts['logistic']:,} + {counts['logistic_text']:,} logistic fits (without and with a text "
-                 f"block): about {minutes:.1f} min projected")
+                 f"block): about {minutes:.1f} min projected, an upper estimate ({PROJECTION_NOTE})")
         _write_json(result, os.path.join(self.out, "timing.json"))
         return result
 
@@ -1229,7 +1242,15 @@ class Job:
         L = len(self.cap.levels)
         nc = min(int(a["cells"]), 4) ** 2
         taps = len(self.taps)
-        dict_fits = taps * len(TARGETS) * (G * F + 4 + 3 * N) if "b" in self.reads_ else 0
+        # read (b) a tap and target: F fold fits at every size of the grid, then at the locked size the final fit,
+        # the two halves, the one-active reference, the two halves with one active, and per replicate its fit, its
+        # two halves and its two halves with one active (the locked size counted as having two or more active)
+        on_b = "b" in self.reads_
+        locked = 6 + 5 * N
+        dict_fits = taps * len(TARGETS) * (G * F + locked) if on_b else 0
+        self.fits_by_size = ({"per_size_of_the_grid": taps * len(TARGETS) * F, "at_the_locked_size":
+                              taps * len(TARGETS) * locked} if on_b else {"per_size_of_the_grid": 0,
+                                                                          "at_the_locked_size": 0})
         per_a = F * (2 * L + L * nc + 1) + (2 * L + L * nc + 1) * 6 + D * 2 * L
         ridge = (taps + 1) * len(TARGETS) * per_a if "a" in self.reads_ else 0
         ndes = 1 + (2 * 4 + 1 if self.cap.has("text_lm") else 0) * (2 if self.cap.has("text_lm_base") else 1) + \
@@ -1278,6 +1299,8 @@ def markdown(read: str, parts: dict) -> str:
                          "variance explained": r["variance_explained"]["observed"],
                          "largest null": r["variance_explained"]["largest_draw"],
                          "stability": r["stability"]["observed"], "largest null stability": r["stability"]["largest_draw"],
+                         "stability, one active (diagnostic)":
+                             (r.get("stability_one_active_diagnostic") or {}).get("observed"),
                          "buckets exist": r["buckets_exist"], "principal (active)": r["principal_reference"]["active"],
                          "primary": r["primary_endpoint"]})
         elif read == "c":
@@ -1309,8 +1332,31 @@ def markdown(read: str, parts: dict) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+PROJECTION_NOTE = ("a grid size's fit time is taken as affine in K x (1 + active) between the smallest and the largest "
+                   "sizes, both timed, and capped at the largest's; every fit at the locked size is charged at the "
+                   "largest size, and the fits on half the rows or with one active at a whole fit's time")
+
+
+def dictionary_seconds(size, small, t_small: float, large, t_large: float) -> float:
+    """The projected seconds of one dictionary fit of ``size`` (K, active) from the timed smallest and largest sizes:
+    affine in K x (1 + active) between them, never below the smallest's nor above the largest's."""
+    w = lambda s: float(s[0]) * (1.0 + float(s[1]))  # noqa: E731
+    lo, hi = w(small), w(large)
+    if hi <= lo:
+        return max(t_small, t_large)
+    f = min(1.0, max(0.0, (w(size) - lo) / (hi - lo)))
+    return min(max(t_large, t_small), max(t_small, t_small + f * (t_large - t_small)))
+
+
+STABLE_BAR_NOT_MET = ("the stable-dictionary bar was not met: repeatable individual prototypes were not shown; "
+                      "compositional structure is not decided by this read")
+
+
 def verdicts(by: Dict[str, dict], fixed_tap: str, digest: str) -> dict:
-    """The stop rules stated before the run, worded as what was tested, read from the results. Read (c)'s row counts
+    """The stop rules stated before the run, worded as what was tested, read from the results. Read (b): when the
+    variance bar passes and the stability bar fails at a locked size with two or more active, the row says that the
+    stable-dictionary bar was not met (``STABLE_BAR_NOT_MET``), never that there are no buckets (with several active a
+    correct fit need not be unique); ``buckets_exist`` itself is unchanged. Read (c)'s row counts
     the language model's own designs (its last token and its suffix tokens at each kept layer) and its floor row (a
     floor above its control is a read of the model that predicted); the unmerged base model's rows never count. The
     borderline rule (no design above its control, the best within 0.05 < (1 + c) / (draws + 1) <= 0.20) is read at
@@ -1318,16 +1364,26 @@ def verdicts(by: Dict[str, dict], fixed_tap: str, digest: str) -> dict:
     out = {"choices_sha256": digest, "verdicts": []}
     b = by.get("b", {})
     if b:
-        prim = {p["target"]: p["result"]["buckets_exist"] for p in b.values() if p["tap"] == fixed_tap}
+        res_b = {p["target"]: p["result"] for p in b.values() if p["tap"] == fixed_tap}
+        prim = {t: x["buckets_exist"] for t, x in res_b.items()}
         e, r = prim.get("empty"), prim.get("diff")
-        if e is False and r is False:
+        names = {"empty": "the empty-prompt response", "diff": "the caption difference"}
+        unstable = {t for t, x in res_b.items() if not x["buckets_exist"] and x["variance_explained"]["passes"]
+                    and not x["stability"]["passes"] and int(x["active"]) >= 2}
+        for t in ("empty", "diff"):
+            if t in unstable:
+                out["verdicts"].append(f"read b at the fixed tap, {names[t]}: {STABLE_BAR_NOT_MET}")
+        plain = [t for t in ("empty", "diff") if prim.get(t) is False and t not in unstable]
+        if plain == ["empty", "diff"]:
             out["verdicts"].append("read b at the fixed tap: no buckets at this size for the empty-prompt response nor "
                                    "for the caption difference")
-        elif e and r is False:
+        elif plain == ["diff"] and e:
             out["verdicts"].append("read b at the fixed tap: the caption difference formed no buckets at this size")
-        elif e is not None:
+        elif e is not None and not unstable:
             out["verdicts"].append(f"read b at the fixed tap: buckets of the empty-prompt response {'pass' if e else 'do not pass'}"
                                    f"; of the caption difference {'pass' if r else 'do not pass'}")
+        elif plain:
+            out["verdicts"].append(f"read b at the fixed tap, {names[plain[0]]}: no buckets at this size")
     c = by.get("c", {})
     if c:
         lm = [x["read"]["passes"] for p in c.values() for d, x in (p.get("result") or {}).items()
