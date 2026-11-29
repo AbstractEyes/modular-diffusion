@@ -19,7 +19,9 @@ latent scale, parts exchanged between two sources, the distance of their weights
 the ``capture`` extra) and response_screen (what the frozen Stable Diffusion 1.5 and its named modules answer with a
 caption and with the empty prompt on fixed noisy latents, every caption difference taken in float32 inside one batch
 call; module taps, reservoirs of sampled places, a matched screen of paraphrases and edits, three text encoders' reads;
-needs the ``capture`` extra).
+needs the ``capture`` extra) and response_screen_reads (the reads of such a capture: a lock of every choice made in
+its fit half, then the read half read once; dictionaries against a Gaussian of the same covariance, ridge and
+logistic reads against permuted controls; needs the ``capture`` extra).
 
 ``det=on`` (any experiment): the matrix library's fixed workspace (``determinism``) is put into the process environment
 here, before the experiment module is imported and before anything touches a card.
@@ -34,7 +36,7 @@ from .config import in_notebook
 
 EXPERIMENTS_PACKAGE = "geolip.modular_diffusion.experiments"
 EXPERIMENTS = ("time_split", "chain_reads", "content", "closed_forms", "stages", "load", "capture", "band_needs",
-               "layout_write", "toy_collective", "lineage", "response_screen")
+               "layout_write", "toy_collective", "lineage", "response_screen", "response_screen_reads")
 
 
 def _det_value(argv: Iterable[str], overrides: dict) -> str:

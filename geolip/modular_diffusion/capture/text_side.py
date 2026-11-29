@@ -29,7 +29,10 @@ otherwise ``AutoModelForCausalLM``. After the adapter is attached and before the
 file must have landed in the model (none missing, none unexpected), and after the merge at least one weight of a layer
 the adapter touched must have changed; otherwise the loader raises. The states are read from the model's decoder
 (``get_decoder``: the text model, with no picture) with ``output_hidden_states``: L + 1 states, 0 the embeddings, L the
-last layer AFTER the final normalization (the others before it).
+last layer AFTER the final normalization (the others before it). The dtype is enforced right after ``from_pretrained``
+(so a loader that returned another dtype cannot make the merge round in it), again on the model with its adapter just
+before the merge, and again after it; ``info["premerge_dtypes"]`` keeps what ``from_pretrained`` returned, the census
+before the adapter and the census at the merge.
 
 FAST KERNELS: transformers uses the packages ``fla`` and ``causal_conv1d`` in place of its own PyTorch code for some
 linear-attention layers when they are installed, and kernels from the Hub when ``use_kernels=True``. The loader passes
@@ -226,6 +229,9 @@ def load_causal_lm(base: str, adapter: str = "", device="cpu", dtype: torch.dtyp
     opts = dict(load_options)
     opts.setdefault("use_kernels", False)
     model = cls.from_pretrained(base, local_files_only=True, dtype=dtype, **opts)
+    returned = parameter_dtypes(model)                 # what from_pretrained returned, before any enforcement
+    model = enforce_dtype(model, dtype, "language model as loaded, before the adapter")
+    premerge = {"returned_by_from_pretrained": returned, "before_the_adapter": parameter_dtypes(model)}
     check = None
     if adapter:
         try:
@@ -240,6 +246,9 @@ def load_causal_lm(base: str, adapter: str = "", device="cpu", dtype: torch.dtyp
                              f"the model are not in the file (first {check['unexpected'][:3]}); name the class it was "
                              f"trained on with model_class=")
         before = _fingerprints(model)
+        # the merge runs in the asked dtype: every tensor (the base's and the adapter's) is cast and checked here
+        model = enforce_dtype(model, dtype, "language model with its adapter, at the merge")
+        premerge["at_the_merge"] = parameter_dtypes(model)
         model = model.merge_and_unload()
         changed = weights_changed(before, model)
         if not changed:
@@ -253,7 +262,7 @@ def load_causal_lm(base: str, adapter: str = "", device="cpu", dtype: torch.dtyp
     info = {"base": str(base), "adapter": str(adapter), "class": type(model).__name__, "class_chosen": cls_name,
             "decoder": type(decoder_of(model)).__name__, "fast_packages": fast, "use_kernels": opts["use_kernels"],
             "load_options": {k: str(v) for k, v in opts.items()}, "adapter_check": check,
-            "dtypes": _say_dtypes("language model", model, log)}
+            "premerge_dtypes": premerge, "dtypes": _say_dtypes("language model", model, log)}
     return model, tok, info
 
 
@@ -345,11 +354,12 @@ def _same(a: List[Tensor], b: List[Tensor]) -> bool:
 
 @torch.no_grad()
 def _states(seqs: List[List[int]], batch: int, device, run: Callable[[Tensor, Tensor], List[Tensor]],
-            what: str, parity_tol: float = 1e-3) -> Tuple[List[Tensor], bool, dict]:
+            what: str, parity_tol: float = 1e-3, check_alone: bool = True) -> Tuple[List[Tensor], bool, dict]:
     """(per kept output float32 [T, D] over all sequences in order, repeat held, parity): right padding with an
     attention mask, each text cut at its own length, empty sequences give no rows and are never run. The first
-    nonempty batch is run twice and must repeat exactly, and its texts are run again one at a time without padding: a
-    state further from the batched one than ``parity_tol`` times the batched state's largest magnitude raises."""
+    nonempty batch is run twice and must repeat exactly, and (with ``check_alone``) its texts are run again one at a
+    time without padding: a state further from the batched one than ``parity_tol`` times the batched state's largest
+    magnitude raises."""
     keep: List[List[Tensor]] = []
     checked = False
     parity = {"texts": 0, "largest_difference": 0.0, "largest_relative": 0.0, "tolerance": float(parity_tol)}
@@ -364,7 +374,7 @@ def _states(seqs: List[List[int]], batch: int, device, run: Callable[[Tensor, Te
             if not _same(outs, again):
                 raise RuntimeError(f"{what}: two passes of the same captions gave different (or non-finite) states; "
                                    f"run it on the CPU or with deterministic algorithms (det=on)")
-            for j, i in enumerate(live):
+            for j, i in enumerate(live if check_alone else []):
                 one_ids, one_mask = _padded([seqs[i]], device)
                 alone = run(one_ids, one_mask)
                 for o, a in zip(outs, alone):
@@ -399,11 +409,12 @@ def channel_rms(states: Tensor) -> Dict[str, float]:
 
 def lm_read(model: nn.Module, tok, captions: Sequence[str], layers: Optional[Sequence[int]] = None, suffix: str = "",
             batch: int = 16, device=None, max_tokens: int = 512,
-            parity_tol: float = 1e-3) -> Tuple[Dict[str, Tensor], dict]:
+            parity_tol: float = 1e-3, check_alone: bool = True) -> Tuple[Dict[str, Tensor], dict]:
     """(packed tensors, info): the language model's hidden states at ``layers`` (``default_layers`` when None) for each
     caption as it is and, when ``suffix`` is given, with the suffix appended (see the module's text), read through the
     model's decoder with ``use_cache=False``. ``info``: the layers, the repeat and parity checks, each kept layer's
-    channel statistics (``channel_rms``) and the suffix's ids with their tokens and decoded strings."""
+    channel statistics (``channel_rms``) and the suffix's ids with their tokens and decoded strings. ``check_alone``
+    False skips the batch-against-alone check (a caller that made it once on this model)."""
     device = device if device is not None else next(model.parameters()).device
     layers = resolve_layers(model, default_layers(model) if layers is None else layers)
     plain = [tokens_with_offsets(tok, c, True, max_tokens) for c in captions]
@@ -417,7 +428,7 @@ def lm_read(model: nn.Module, tok, captions: Sequence[str], layers: Optional[Seq
         return [hs[l] for l in layers]
 
     out = _pack(seqs, offs)
-    states, rep, par = _states(seqs, batch, device, run, "language model", parity_tol)
+    states, rep, par = _states(seqs, batch, device, run, "language model", parity_tol, check_alone)
     width = int(getattr(getattr(model.config, "text_config", None) or model.config, "hidden_size"))
     for l, s in zip(layers, states or [torch.zeros(0, width)] * len(layers)):
         out[f"layer_{l}"] = s
@@ -434,7 +445,8 @@ def lm_read(model: nn.Module, tok, captions: Sequence[str], layers: Optional[Seq
         for k, v in p2.items():
             out[f"suffix.{k}"] = v
         out["suffix.start"] = torch.tensor([len(s) for s in seqs], dtype=torch.int32)
-        states2, rep2, par2 = _states(seqs2, batch, device, run, "language model with the suffix", parity_tol)
+        states2, rep2, par2 = _states(seqs2, batch, device, run, "language model with the suffix", parity_tol,
+                                      check_alone)
         for l, s in zip(layers, states2):
             out[f"suffix.layer_{l}"] = s
         info.update({"suffix_ids": s_ids, "suffix_tokens": tok.convert_ids_to_tokens(s_ids),
@@ -445,9 +457,10 @@ def lm_read(model: nn.Module, tok, captions: Sequence[str], layers: Optional[Seq
 
 
 def t5_read(model: nn.Module, tok, captions: Sequence[str], batch: int = 16, device=None,
-            max_tokens: int = 512, parity_tol: float = 1e-3) -> Tuple[Dict[str, Tensor], dict]:
+            max_tokens: int = 512, parity_tol: float = 1e-3,
+            check_alone: bool = True) -> Tuple[Dict[str, Tensor], dict]:
     """(packed tensors, info): the T5 encoder's token ids (with its special tokens), character offsets and last states
-    (``states``) for each caption."""
+    (``states``) for each caption (``check_alone`` as in ``lm_read``)."""
     device = device if device is not None else next(model.parameters()).device
     plain = [tokens_with_offsets(tok, c, True, max_tokens) for c in captions]
     seqs, offs = [p[0] for p in plain], [p[1] for p in plain]
@@ -456,7 +469,7 @@ def t5_read(model: nn.Module, tok, captions: Sequence[str], batch: int = 16, dev
         return [model(input_ids=ids, attention_mask=mask).last_hidden_state]
 
     out = _pack(seqs, offs)
-    states, rep, par = _states(seqs, batch, device, run, "T5 encoder", parity_tol)
+    states, rep, par = _states(seqs, batch, device, run, "T5 encoder", parity_tol, check_alone)
     out["states"] = states[0] if states else torch.zeros(0, int(model.config.d_model))
     return out, {"repeat": bool(rep), "parity": par, "tokens": int(out["ids"].numel())}
 

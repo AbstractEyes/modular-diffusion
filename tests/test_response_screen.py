@@ -95,8 +95,13 @@ def test_every_store_and_the_manifest(whole):
     units = [json.loads(x)["unit"] for x in open(os.path.join(out, "timings.jsonl"), encoding="utf-8")]
     assert max(i for i, u in enumerate(units) if u.startswith("text_lm_c")) < min(
         i for i, u in enumerate(units) if u.startswith("text_lm_base"))
-    lm_units = [v for k, v in m["text"].items() if k.startswith("text_lm")]
-    assert all(v["read"]["parity"]["texts"] > 0 and "channel_rms" in v["read"] for v in lm_units)
+    lm_units = {k: v for k, v in m["text"].items() if k.startswith("text_lm")}
+    assert all("channel_rms" in v["read"] for v in lm_units.values())
+    # the batch-against-alone check runs on each model's first block only
+    for k, v in lm_units.items():
+        first = k.endswith("_c00000")
+        assert v["read"]["batch_against_alone_checked_here"] is first
+        assert (v["read"]["parity"]["texts"] > 0) is first, k
     for half, pairs in m["derangements"].items():
         assert all(r != o for r, o in pairs) and sorted(o for _, o in pairs) == sorted(r for r, _ in pairs)
     # the loaders' printed dtypes are kept with the text units

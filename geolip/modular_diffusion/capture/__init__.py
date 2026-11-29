@@ -21,6 +21,10 @@ asked only where its band is.
                 to return a given tensor; seeded places of a grid and seeded derangements
     text_side   what three text encoders make of captions: the teacher's own, a causal language model (an adapter merged
                 at load) at named layers with and without a read-out suffix, a T5 encoder; ids and character offsets
+    screen_stats  the statistics of the response screen's reads: the one pass rule against a control, grouped folds,
+                ridge paths, a sparse non-negative dictionary, a Gaussian reference of the same covariance, the logistic
+                model fitted by damped Newton steps in factored form
+    screen_reads  the reads themselves on tensors in memory: what chooses takes the fit half only
 
 Conventions: steps t = 0 .. 999, larger is noisier; z_t = sqrt(a_t) x0 + sqrt(1 - a_t) eps; the teacher predicts eps.
 

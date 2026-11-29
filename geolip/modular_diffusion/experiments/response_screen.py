@@ -126,7 +126,7 @@ LEVELS = (45, 145, 245, 345, 445, 545, 645, 745, 845, 945, 350, 750)
 DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16}
 EXAMPLE = "response_screen_example.json"
 UNSTABLE = ("log.txt", "timings.json", "timings.jsonl")      # the files that differ from run to run
-DEFAULTS = dict(variant="capture", teacher="", repo="runwayml/stable-diffusion-v1-5",
+DEFAULTS = dict(variant="capture", teacher="", repo="stable-diffusion-v1-5/stable-diffusion-v1-5",
                 revision="451f4fe16113bff5a5d2269ed5ad43b0592e9a14", tiny=0, data="", captions="", out="",
                 device="cpu", first_row=1000, rows=2000, fit_rows=1000, twins=250,
                 levels=",".join(str(x) for x in LEVELS), tag="response_screen", taps=",".join(TAPS),
@@ -777,13 +777,18 @@ def _text_unit(job: Job, unit: dict, models: dict, teacher_text_states: dict) ->
                                             "eot": t["eot"].to(torch.int32)}, store_dtype, "teacher text states")}
     caps = [x["text"] for x in job.texts[unit["first"]:unit["first"] + unit["n"]]]
     model, tok, info = models[unit["kind"]]
+    # the batch-against-alone check runs once a model: on the job's first block of that model (so a continued job
+    # writes the same files as an unstopped one)
+    first = int(unit["first"]) == 0
     if unit["kind"] in ("text_lm", "text_lm_base"):
         layers = _ints(a["lm_layers"], "lm_layers") or None
         packed, rinfo = text_side.lm_read(model, tok, caps, layers, a["lm_suffix"], int(a["text_batch"]),
-                                          max_tokens=int(a["max_tokens"]), parity_tol=float(a["lm_parity_tol"]))
+                                          max_tokens=int(a["max_tokens"]), parity_tol=float(a["lm_parity_tol"]),
+                                          check_alone=first)
     else:
         packed, rinfo = text_side.t5_read(model, tok, caps, int(a["text_batch"]), max_tokens=int(a["max_tokens"]),
-                                          parity_tol=float(a["lm_parity_tol"]))
+                                          parity_tol=float(a["lm_parity_tol"]), check_alone=first)
+    rinfo["batch_against_alone_checked_here"] = first
     models.setdefault("read_info", {})[unit["kind"]] = rinfo
     return {unit["kind"]: _cast_text(packed, store_dtype, unit["kind"])}
 
@@ -1140,27 +1145,50 @@ def _timing(a: dict, job: Job, log, t0: float) -> dict:
     states = text_side.teacher_text(teacher, ["a photo", ""])["states"]
     want = job.expected_passes()
     rows = {}
+    L = len(job.levels)
+    twin_rows = 2 * job.twins                       # rows read with three prompts (caption, empty, other)
+    plain_rows = job.n_rows - twin_rows
+    matched_calls = want["matched"] // len(BRANCHES)
     for b in _ints(a["time_batches"], "time_batches"):
-        z = torch.cat([job.noised(job.rows[i % job.n_rows], job.levels[0]) for i in range(b)]).repeat_interleave(2, 0)
-        st = states.repeat(b, 1, 1)
-
-        def one():
-            eps, rec = teacher_call(teacher, z, job.levels[0], st, job.taps)
-            return eps.sum().item()
-
+        z1 = torch.cat([job.noised(job.rows[i % job.n_rows], job.levels[0]) for i in range(b)])
+        calls = {2: (z1.repeat_interleave(2, 0), states.repeat(b, 1, 1))}
+        if job.twins:
+            calls[3] = (z1.repeat_interleave(3, 0), torch.cat([states, states[:1]]).repeat(b, 1, 1))
+        sec = {}
         try:
-            sec = _seconds(one, reps, cuda)
+            for prompts, (z, st) in calls.items():
+                def one(z=z, st=st):
+                    eps, rec = teacher_call(teacher, z, job.levels[0], st, job.taps)
+                    return eps.sum().item()
+                sec[prompts] = _seconds(one, reps, cuda)
         except torch.cuda.OutOfMemoryError:
-            log(f"teacher with the hooks, {b} rows a call: out of the card's memory; no larger batch is tried")
             if cuda:
                 torch.cuda.empty_cache()
+            if 2 not in sec:
+                log(f"teacher with the hooks, {b} rows a call: out of the card's memory; no larger batch is tried")
+                break
+        fits_three = (3 in sec) or not job.twins
+        # the capture's seconds: its plain rows in two-prompt calls, its twin rows in three-prompt calls, the matched
+        # screen in four-prompt calls of one row (counted at the two-prompt rate a pass)
+        s2 = sec[2] / (2 * b)
+        s3 = sec[3] / (3 * b) if 3 in sec else float("nan")
+        total = (plain_rows * L * 2 * s2 + (twin_rows * L * 3 * s3 if job.twins else 0.0) + matched_calls * 4 * s2)
+        rows[str(b)] = {"rows": b, "passes": 2 * b, "seconds": sec[2], "passes_a_second": 2 * b / sec[2],
+                        "seconds_three_prompts": sec.get(3), "fits_three_prompts": bool(fits_three),
+                        "capture_minutes": total / 60 if fits_three else float("nan")}
+        log(f"teacher with the hooks, {b} rows a call: two prompts {sec[2]:.4g} s ({2 * b / sec[2]:.1f} passes a second)"
+            + (f"; three prompts {sec[3]:.4g} s" if 3 in sec else ("; three prompts: out of the card's memory"
+                                                                    if job.twins else ""))
+            + f"; the capture in about {rows[str(b)]['capture_minutes']:.1f} min")
+        if not fits_three:
             break
-        rows[str(b)] = {"rows": b, "passes": 2 * b, "seconds": sec, "passes_a_second": 2 * b / sec,
-                        "capture_minutes": want["total"] / (2 * b / sec) / 60}
-        log(f"teacher with the hooks, {b} rows ({2 * b} passes) a call: {sec:.4g} s; {2 * b / sec:.1f} passes a second;"
-            f" the capture's {want['total']:,} passes in about {rows[str(b)]['capture_minutes']:.1f} min")
-    caps = [x["text"] for x in job.texts[1:1 + int(a["text_batch"])]]
+    # the text reads as steady batched work (blocks of text_block captions, each with its one repeat check), and the
+    # one-off batch-against-alone check apart, counted once a model
+    block = int(a["text_block"])
+    caps = [x["text"] for x in job.texts[1:1 + block]] or [""]
+    n_blocks = math.ceil(len(job.texts) / block)
     text = {}
+    tol = float(a["lm_parity_tol"])
     for kind, on in (("text_lm", a["lm"]), ("text_t5", a["t5"])):
         if not on:
             continue
@@ -1168,15 +1196,27 @@ def _timing(a: dict, job: Job, log, t0: float) -> dict:
         _models(job, kind, models)
         model, tok, info = models[kind]
         if kind == "text_lm":
-            fn = lambda: text_side.lm_read(model, tok, caps, _ints(a["lm_layers"], "lm_layers") or None,  # noqa: E731
-                                           a["lm_suffix"], len(caps), max_tokens=int(a["max_tokens"]))
+            def read(check, cs, model=model, tok=tok):
+                return text_side.lm_read(model, tok, cs, _ints(a["lm_layers"], "lm_layers") or None, a["lm_suffix"],
+                                         int(a["text_batch"]), max_tokens=int(a["max_tokens"]), parity_tol=tol,
+                                         check_alone=check)
         else:
-            fn = lambda: text_side.t5_read(model, tok, caps, len(caps), max_tokens=int(a["max_tokens"]))  # noqa: E731
-        sec = _seconds(fn, reps, cuda)
-        text[kind] = {"captions": len(caps), "seconds": sec,
-                      "job_minutes": sec * len(job.texts) / max(1, len(caps)) / 60, "dtypes": info["dtypes"]}
-        log(f"{kind}: {len(caps)} captions a call (each read twice inside: the repeat check) {sec:.4g} s; all "
-            f"{len(job.texts):,} captions in about {text[kind]['job_minutes']:.1f} min")
+            def read(check, cs, model=model, tok=tok):
+                return text_side.t5_read(model, tok, cs, int(a["text_batch"]), max_tokens=int(a["max_tokens"]),
+                                         parity_tol=tol, check_alone=check)
+        steady = _seconds(lambda: read(False, caps), reps, cuda)
+        first = caps[:int(a["text_batch"])]
+        check = max(0.0, _seconds(lambda: read(True, first), reps, cuda) - _seconds(lambda: read(False, first), reps,
+                                                                                     cuda))
+        per_model = steady * n_blocks * (block / len(caps)) + check
+        models_read = 2 if kind == "text_lm" and int(a["lm_compare_base"]) else 1
+        text[kind] = {"captions_timed": len(caps), "block_seconds": steady, "blocks": n_blocks,
+                      "check_seconds_once": check, "models": models_read,
+                      "job_minutes": per_model * models_read / 60, "dtypes": info["dtypes"]}
+        log(f"{kind}: a block of {len(caps)} captions {steady:.4g} s (steady, with its repeat check) x {n_blocks} "
+            f"blocks + the batch-against-alone check once {check:.3g} s" +
+            (" ; x 2 for the unmerged base's read" if models_read == 2 else "") +
+            f": about {text[kind]['job_minutes']:.1f} min")
         del models
     result = {"experiment": EXPERIMENT, "variant": "timing", "version": __version__, "card": _card(job.device),
               "torch": torch.__version__, "passes": want, "teacher": rows, "text": text,
