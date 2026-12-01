@@ -111,7 +111,8 @@ NEW_FILES = ["geolip/modular_diffusion/staged.py", "geolip/modular_diffusion/for
              "tests/test_capture_chain_read.py", "tests/test_toy_prompt_to_picture.py", "tests/test_toy_swap.py",
              "tests/test_micro.py", "geolip/modular_diffusion/capture/process.py",
              "geolip/modular_diffusion/experiments/lineage.py", "tests/test_process.py", "tests/test_lineage.py",
-             "tests/test_capture_steering.py"]
+             "tests/test_capture_steering.py", "tests/test_reads_repair.py", "tests/test_reads_repair_job.py",
+             "tests/reads_b_before.py"]
 MORE_WORDS = r"(?i)\bE\d\d\b|\bmd0|\bmr_|\bmind\b|prototype night"
 
 

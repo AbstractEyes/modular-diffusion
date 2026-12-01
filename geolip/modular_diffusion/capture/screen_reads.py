@@ -529,12 +529,80 @@ def b_fold_dictionary(v_train: Tensor, k: int, a: int, tag: str, rounds: int) ->
     return S.fit_dictionary(v_train, k, a, tag, rounds)
 
 
+SIZE_RULES = ("frozen", "excess")
+STATISTICS = ("mean_cosine", "use_weighted_cosine")
+
+
+def _mean_se(v: Sequence[float]) -> Tuple[float, float]:
+    """(mean, standard error) over the values, in the form of ``b_choose``'s own statistics: not a number when any
+    value is not a number."""
+    good = [x for x in v if math.isfinite(x)]
+    mean = sum(good) / len(good) if len(good) == len(v) and good else float("nan")
+    se = (sum((x - mean) ** 2 for x in good) / (len(good) - 1) / len(good)) ** 0.5 if len(good) > 1 else 0.0
+    return mean, se
+
+
+def _smallest_within_se(stats: Dict[str, dict]) -> Tuple[str, float, str]:
+    """(the best size, the bar, the chosen size) of ``{"KxA": {"mean", "se"}}``: the smallest size (K first, then the
+    active count) whose mean is at least the best mean minus that best one's standard error."""
+    finite = {k: s for k, s in stats.items() if math.isfinite(s["mean"])}
+    if not finite:
+        raise ValueError("no configuration of the grid could be fitted on these rows")
+    best = max(finite, key=lambda k: finite[k]["mean"])
+    bar = finite[best]["mean"] - finite[best]["se"]
+    order = sorted(finite, key=lambda k: (int(k.split("x")[0]), int(k.split("x")[1])))
+    return best, bar, next(k for k in order if finite[k]["mean"] >= bar)
+
+
+def b_fold_replicates(y: Tensor, folds: Tensor, nfold: int, grid: Sequence[Tuple[int, int]], tag: str,
+                      rounds: int, fold_nulls: int) -> Dict[str, List[List[float]]]:
+    """{"KxA": [one list a fold of ``fold_nulls`` numbers]}: for each fold, a Gaussian of THAT FOLD'S TRAINING ROWS
+    only (their raw mean and covariance); each replicate drawn as a training part and a validation part of the fold's
+    own sizes, its scaling learned on its training part, both parts as unit views by it; at each size a dictionary
+    fitted on the training part with ``rounds`` rounds (the same depth as the data's fold fits) and its variance
+    explained on the validation part."""
+    out: Dict[str, List[List[float]]] = {f"{k}x{a}": [[] for _ in range(int(nfold))] for k, a in grid}
+    for f in range(int(nfold)):
+        tr, va = folds != f, folds == f
+        gauss = S.Gaussian(y[tr])                         # that fold's training rows only
+        for r in range(int(fold_nulls)):
+            gt = gauss.draw(int(tr.sum()), f"{tag}/fold{f}/null{r}/train")
+            gv = gauss.draw(int(va.sum()), f"{tag}/fold{f}/null{r}/valid")
+            gsc = S.Scaling.fit(gt)
+            gvt, _ = S.unit_view(gt, gsc)
+            gvv, _ = S.unit_view(gv, gsc)
+            for k, a in grid:
+                if gvt.shape[0] < k:
+                    out[f"{k}x{a}"][f].append(float("nan"))
+                    continue
+                gp = b_fold_dictionary(gvt, k, a, f"{tag}/fold{f}/null{r}/{k}x{a}", rounds)
+                out[f"{k}x{a}"][f].append(S.variance_explained(gvv, gp, a))
+    return out
+
+
 def b_choose(y: Tensor, pic: Tensor, folds: Tensor, nfold: int, grid: Sequence[Tuple[int, int]], tag: str,
-             rounds: int = 50) -> dict:
+             rounds: int = 50, size_rule: str = "frozen", fold_nulls: int = 3) -> dict:
     """The dictionary's size by the grouped folds of the fit half: for every (K, active) of ``grid``, fitted on four
     folds (the view's scaling learned on those four, cached across the grid) and scored on the fifth: the fold
     variance explained, its mean and standard error. THE CHOICE: the SMALLEST configuration (K first, then the active
-    count) whose mean is within one standard error of the grid's best mean."""
+    count) whose mean is within one standard error of the grid's best mean.
+
+    ``size_rule`` names the rule that sets ``K`` and ``active`` of the result:
+
+        frozen   the choice above (the default; nothing else is drawn or fitted)
+        excess   the same rule on the excess over a Gaussian of each fold's training rows: d(f, s) = the data's fold
+                 variance explained at size s minus the mean over ``fold_nulls`` replicates of that fold's Gaussian
+                 (``b_fold_replicates``, fitted with the same ``rounds``); the smallest size whose mean of d over the
+                 folds is at least the best mean minus that best one's standard error. Returned beside the data's
+                 numbers: every replicate's value, d by fold with its mean and standard error at each size, and the
+                 size each rule picks (``sizes``).
+
+    With the default the numerical work and every number are the plain rule's; the result names its rule
+    (``size_rule``), so its bytes are not those of a result that does not name it."""
+    if size_rule not in SIZE_RULES:
+        raise ValueError(f"size_rule is one of {list(SIZE_RULES)}, not {size_rule!r}")
+    if size_rule == "excess" and int(fold_nulls) < 1:
+        raise ValueError("the excess size rule needs at least one replicate a fold (fold_nulls >= 1)")
     per = {f"{k}x{a}": [] for k, a in grid}
     for f in range(int(nfold)):
         tr, va = folds != f, folds == f
@@ -561,7 +629,23 @@ def b_choose(y: Tensor, pic: Tensor, folds: Tensor, nfold: int, grid: Sequence[T
     order = sorted(finite, key=lambda k: (int(k.split("x")[0]), int(k.split("x")[1])))
     chosen = next(k for k in order if finite[k]["mean"] >= bar)
     k, a = (int(x) for x in chosen.split("x"))
-    return {"grid": stats, "best": best, "bar": bar, "K": k, "active": a}
+    if size_rule == "frozen":
+        return {"grid": stats, "best": best, "bar": bar, "K": k, "active": a, "size_rule": "frozen"}
+    # the excess over a Gaussian of each fold's training rows
+    reps = b_fold_replicates(y, folds, nfold, grid, tag, rounds, fold_nulls)
+    contrast = {}
+    for name, v in per.items():
+        d = [v[f] - sum(reps[name][f]) / len(reps[name][f]) for f in range(int(nfold))]
+        mean, se = _mean_se(d)
+        contrast[name] = {"folds": d, "mean": mean, "se": se}
+    best_x, bar_x, chosen_x = _smallest_within_se(contrast)
+    kx, ax = (int(x) for x in chosen_x.split("x"))
+    return {"grid": stats, "best": best, "bar": bar, "K": kx, "active": ax, "size_rule": "excess",
+            "sizes": {"frozen": chosen, "excess": chosen_x},
+            "excess": {"fold_nulls": int(fold_nulls), "replicates": reps, "contrast": contrast, "best": best_x,
+                       "bar": bar_x,
+                       "note": "d = the data's fold variance explained minus the mean of that fold's Gaussian "
+                               "replicates; best and bar above are the plain rule's, these are the excess rule's"}}
 
 
 def split_pictures(npic: int, tag: str) -> Tensor:
@@ -580,6 +664,73 @@ def _two_halves(v_a: Tensor, v_b: Tensor, k: int, a: int, tag: str, rounds: int)
     return S.match_cosine(pa, pb)["mean"]
 
 
+def use_energy(v: Tensor, p: Tensor, a: int) -> Tensor:
+    """float64 [K] on the processor: each prototype's sum, over the rows of ``v`` encoded with ``p`` at ``a`` active,
+    of its squared code. The codes are moved to the processor first and summed there in the rows' order (a sum by
+    index has no fixed order of addition on a card)."""
+    idx, val = S.encode(v, p, a)
+    idx, val = idx.cpu(), val.cpu()
+    out = torch.zeros(p.shape[0], dtype=torch.float64)
+    return out.index_add_(0, idx.reshape(-1), (val.double() ** 2).reshape(-1))
+
+
+def use_weighted_record(match: dict, e_a: Tensor, e_b: Tensor) -> dict:
+    """The cosine weighted by use of a one-to-one matching ``match`` (``screen_stats.match_cosine``'s result) of two
+    dictionaries, each prototype's use ``e_a`` / ``e_b`` [K] on its OWN half: the sum over the matched pairs (i, j), in
+    the matching's order, of 1/2 (eA[i] / sA + eB[j] / sB) x cosine(i, j), with sA = max(sum eA, 1e-300) and sB
+    alike. A prototype with no use has weight zero. A half whose total use is zero has shares of zero, so every pair
+    keeps one half of the other half's share: with one such half the value is one half of the other half's weighted
+    cosine, with both it is 0.0; the value is never replaced, and the two flags say which half had none. Each half's
+    total use (``use_total_first``, ``use_total_second``) is kept as it is, beside its share vector."""
+    sa = e_a / e_a.sum().clamp_min(1e-300)
+    sb = e_b / e_b.sum().clamp_min(1e-300)
+    pairs, cos = match["pairs"], [float(c) for c in match["cosines"]]
+    weights = [0.5 * (float(sa[i]) + float(sb[j])) for i, j in pairs]
+    return {"mean_cosine": match["mean"], "use_weighted_cosine": sum(w * c for w, c in zip(weights, cos)),
+            "pairs": [[int(i), int(j)] for i, j in pairs], "pair_cosines": cos,
+            "share_first": [float(x) for x in sa], "share_second": [float(x) for x in sb],
+            "use_total_first": float(e_a.sum()), "use_total_second": float(e_b.sum()),
+            "zero_energy_first": bool(float(e_a.sum()) == 0.0), "zero_energy_second": bool(float(e_b.sum()) == 0.0)}
+
+
+def _two_halves_weighted(v_a: Tensor, v_b: Tensor, k: int, a: int, tag: str, rounds: int) -> Optional[dict]:
+    """``_two_halves`` with the cosine weighted by use beside the mean cosine: the same two fits under the same tags,
+    the same matching; each half encoded with its own dictionary for the use (``use_weighted_record``)."""
+    if v_a.shape[0] < k or v_b.shape[0] < k:
+        return None
+    pa = S.fit_dictionary(v_a, k, a, f"{tag}/first", rounds)
+    pb = S.fit_dictionary(v_b, k, a, f"{tag}/second", rounds)
+    return use_weighted_record(S.match_cosine(pa, pb), use_energy(v_a, pa, a), use_energy(v_b, pb, a))
+
+
+ZERO_USE_RULE = ("the guard on a half with no use: when either half of the DATA has a total use of zero, the "
+                 "dictionary is not eligible for the verdict whatever its comparison with the draws (a replicate's "
+                 "half with no use changes nothing: its value counts as it is); the statistic itself is never "
+                 "replaced. A record that could not be made (a half with fewer rows than K) is missing, not a half "
+                 "with no use: its value is not a number (a draw that is not a number counts at or above the data; "
+                 "data that are not a number never pass) and, for the data, eligibility is left undecided (None)")
+
+WEIGHTED_RAW = ("zero_energy_first", "zero_energy_second", "use_total_first", "use_total_second", "share_first",
+                "share_second", "pairs", "pair_cosines")
+
+
+def _weighted_raw(data: Optional[dict], draws: Sequence[Optional[dict]], record: dict) -> dict:
+    """The raw values behind the weighted cosine's record (``record``: ``screen_stats.against`` of the data's value
+    and the draws' values), for the data and for every replicate draw in its order: the two zero-use flags, each
+    half's total use, the two share vectors, the matched pairs and their cosines (``WEIGHTED_RAW``; a draw's under
+    ``draws_<name>``). A record that could not be made (``None``: a half with fewer rows than K) is written as MISSING
+    (``record_missing``, ``draws_record_missing``) with its fields None, never as two false zero-use flags; whether
+    each value is a finite number is written beside it (``observed_finite``, ``draws_finite``)."""
+    out = {"record_missing": data is None, "observed_finite": math.isfinite(float(record["observed"]))}
+    for key in WEIGHTED_RAW:
+        out[key] = None if data is None else data[key]
+    out["draws_record_missing"] = [d is None for d in draws]
+    out["draws_finite"] = [math.isfinite(float(x)) for x in record["draws"]]
+    for key in WEIGHTED_RAW:
+        out[f"draws_{key}"] = [None if d is None else d[key] for d in draws]
+    return out
+
+
 def _lift_agreement(v_a: Tensor, v_b: Tensor, p: Tensor, a: int) -> Optional[float]:
     if a < 2:
         return None
@@ -589,13 +740,30 @@ def _lift_agreement(v_a: Tensor, v_b: Tensor, p: Tensor, a: int) -> Optional[flo
 
 
 def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, locked: dict, null_draws: int,
-           tag: str, rounds: int = 50) -> Tuple[dict, dict]:
+           tag: str, rounds: int = 50, statistic: str = "mean_cosine") -> Tuple[dict, dict]:
     """Read (b) on the read half, read once, with the locked dictionary (``locked``: prototypes, the scaling, K,
     active): its variance explained and its two-halves stability (the read half cut in two by picture), each against
     ``null_draws`` replicates of a Gaussian of the fit half's raw mean and covariance, each replicate fitted at the
     data's locked configuration with a fit set and a read set of the data's sizes; the principal-directions reference;
     the one-active diagnostic; the balance; the co-activation's agreement between the two sub-halves. -> (result,
-    kept tensors)."""
+    kept tensors).
+
+    ``statistic`` names the two-halves stability that ``stability`` holds and the verdict reads:
+
+        mean_cosine           the mean matched cosine (the default; ``mean_cosine`` holds the same record)
+        use_weighted_cosine   the cosine weighted by use (``use_weighted_record``), for the data and every replicate
+                              from the same fits and the same matching; computed only when named. Beside it
+                              ``mean_cosine`` holds the mean cosine's record of the same fits, and the guard on a
+                              half with no use (``ZERO_USE_RULE``) sets ``stability_eligible``; ``buckets_exist``
+                              needs it. The record keeps the raw values of the data and of every replicate draw
+                              (``_weighted_raw``): flags, totals of use, share vectors, pairs and their cosines.
+
+    With the default statistic the numerical work is the plain read's (the same fits, encodings and moves of codes);
+    the result names its statistic (``stability_statistic``, and ``mean_cosine`` beside ``stability``), so its bytes
+    are not those of a result that does not name it."""
+    if statistic not in STATISTICS:
+        raise ValueError(f"statistic is one of {list(STATISTICS)}, not {statistic!r}")
+    weighted = statistic == "use_weighted_cosine"
     k, a = int(locked["K"]), int(locked["active"])
     p = locked["prototypes"]
     sc = S.Scaling(locked["mean"], locked["std"])
@@ -605,7 +773,11 @@ def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, lock
     first = split_pictures(npic_read, f"{tag}/read_cut").to(pic_read.device)
     in_a = first[pic_read[kept_r]]
     va, vb = vr[in_a], vr[~in_a]
-    stab = _two_halves(va, vb, k, a, f"{tag}/stability", rounds)
+    if weighted:
+        wrec = _two_halves_weighted(va, vb, k, a, f"{tag}/stability", rounds)
+        stab = wrec["mean_cosine"] if wrec is not None else None
+    else:
+        stab = _two_halves(va, vb, k, a, f"{tag}/stability", rounds)
     # a diagnostic beside the stability: the same two halves fitted with ONE active bucket at the locked K (with one
     # active the best fit is closer to unique, so a failed stability at two or more active can be told apart from
     # prototypes that do not repeat at all); it decides nothing
@@ -623,6 +795,7 @@ def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, lock
     # the Gaussian reference
     gauss = S.Gaussian(y_fit)
     null_ve, null_stab, null_lift, null_starts, null_stab1 = [], [], [], [], []
+    null_w, null_wrecs = [], []
     for r in range(int(null_draws)):
         gf = gauss.draw(y_fit.shape[0], f"{tag}/null{r}/fit")
         gr = gauss.draw(y_read.shape[0], f"{tag}/null{r}/read")
@@ -635,7 +808,13 @@ def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, lock
         null_ve.append(S.variance_explained(gvr, gp, a))
         cut = torch.zeros(gvr.shape[0], dtype=torch.bool, device=gvr.device)
         cut[torch.randperm(gvr.shape[0], generator=seeded(f"{tag}/null{r}/cut"))[:int(in_a.sum())].to(gvr.device)] = True
-        s = _two_halves(gvr[cut], gvr[~cut], k, a, f"{tag}/null{r}/stability", rounds)
+        if weighted:
+            wr = _two_halves_weighted(gvr[cut], gvr[~cut], k, a, f"{tag}/null{r}/stability", rounds)
+            s = wr["mean_cosine"] if wr is not None else None
+            null_w.append(wr["use_weighted_cosine"] if wr is not None else float("nan"))
+            null_wrecs.append(wr)                     # the whole record, or None (missing), kept as it is
+        else:
+            s = _two_halves(gvr[cut], gvr[~cut], k, a, f"{tag}/null{r}/stability", rounds)
         null_stab.append(s if s is not None else float("nan"))
         if a > 1:
             s1 = _two_halves(gvr[cut], gvr[~cut], k, 1, f"{tag}/null{r}/stability_one_active", rounds)
@@ -644,8 +823,19 @@ def b_read(y_fit: Tensor, y_read: Tensor, pic_read: Tensor, npic_read: int, lock
         null_lift.append(li if li is not None else float("nan"))
     ve_c = S.against(ve, null_ve)
     st_c = S.against(stab if stab is not None else float("nan"), null_stab)
+    extra: dict = {"stability_statistic": statistic, "mean_cosine": st_c}
+    exists = bool(ve_c["passes"] and st_c["passes"])
+    if weighted:
+        w_c = S.against(wrec["use_weighted_cosine"] if wrec is not None else float("nan"), null_w)
+        # the guard reads the DATA's flags only; a missing data record leaves eligibility undecided (None)
+        eligible = None if wrec is None else not (bool(wrec["zero_energy_first"]) or bool(wrec["zero_energy_second"]))
+        extra = {"stability_statistic": statistic, "mean_cosine": st_c,
+                 "use_weighted_cosine": dict(w_c, **_weighted_raw(wrec, null_wrecs, w_c)),
+                 "stability_eligible": eligible, "eligibility_rule": ZERO_USE_RULE}
+        st_c = w_c
+        exists = bool(ve_c["passes"] and w_c["passes"] and eligible is True)
     res = {"K": k, "active": a, "variance_explained": ve_c, "stability": st_c,
-           "buckets_exist": bool(ve_c["passes"] and st_c["passes"]),
+           "buckets_exist": exists, **extra,
            "principal_reference": dict(pca, note="the read half's variance explained by the fit half's leading K and "
                                                   "leading active-count principal directions: a scale beside the "
                                                   "number; it decides nothing (only the Gaussian reference does)"),

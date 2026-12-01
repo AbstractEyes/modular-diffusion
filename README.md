@@ -134,6 +134,35 @@ observed value, a read passes when 20 (1 + c) <= draws + 1. `variant=timing` tim
 every K of the grid, with a closed-form and with an iterative active count) and projects the job's minutes: a reference
 built from timed fits, not a bound.
 
+Three settings of the bucket read change how a dictionary's size is chosen and how its repeatability is read; their
+defaults keep the plain rules and do the same numerical work as before, while the output bytes change (each result
+names its rule and statistic, and the lock carries the settings). `b_size_rule=frozen` (the default) takes the smallest
+size within one standard error of the best fold variance explained; `b_size_rule=excess` takes the same rule on the
+excess of each fold's variance explained over that of Gaussian replicates of the fold's own training rows (`b_fold_nulls`
+of them a fold, 3 by default), so a gain that a structureless Gaussian makes too does not choose the size.
+`b_statistic=mean_cosine` (the default) reads the two halves' dictionaries by their mean matched cosine;
+`b_statistic=use_weighted_cosine` weights each matched pair by how much the two halves use its prototypes, keeps the raw
+values of the data and of every replicate, and a dictionary that one half of the data does not use at all is not
+eligible (when the data's weighted record cannot be made, its eligibility is reported as undecided, not as a pass or a
+failure). The size rule sets the locked dictionaries, so it changes the buckets the later reads use: each of their
+results records the rule and the dictionary file's checksum. The settings belong to the lock: a lock made under other
+settings is refused, left as it is with its results, and another `out=` is chosen; a result part of an earlier lock in
+the same folder is moved aside to a path that holds no file and never mixed in. At the fixed tap the read of what a
+sampler has is computed twice in the same process, and its two statements (no step above its bar; no text step above
+its bar for the caption difference) are read there only, from both runs, after the fixed tap's results are checked
+against the lock (every step, every draw, every recorded count and pass, each part's stamps and its states layer): the
+other taps are computed once and decide nothing. Its gains and draws keep a value that is not a finite number apart by
+its kind (not a number, plus or minus infinity) beside the null that JSON stores for it, and a null whose kind is not
+recorded is not guessed. A frame that is incomplete pauses the steps that depend on that read; so does a missing second
+run or a split between the two runs; a statement that holds in neither run is corroborated only when the same step
+passes in both. The job's timing lines are kept outside the results, so timing cannot change them. While the second run
+is pending, its checkpoint names the execution that wrote it; the second run counts as started only from one start
+line of that execution after its first run's line, and is timed as done only once its checks have passed: its
+coverage, its comparison with the first run, and both runs checked against the lock as the verdict checks them (two
+runs that agree with each other can both be short of the lock). The number of draws (`draws`) is taken exactly, a
+whole number of at least 1: any other value is refused as it is given, before anything runs, and a job built with such
+a value makes no fit of this read (its parts are recorded as not made and its verdict is incomplete).
+
 An engine's numbers are float32; the teacher may be kept in half precision on a card (every part casts its inputs to
 its own precision and answers in the latents'). `tests/test_capture_cuda.py` runs the reads, the measurements, the
 sampler and the trainer with its resume on a card, and the random start, the reads during training, a held-out probe
