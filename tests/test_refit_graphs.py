@@ -2,6 +2,8 @@
 ``_side_by_side``; version 0.21.1): the same numbers as v0.21.0's coder (``codes_before``, the tag's code), bit for
 bit. On the processor the steps run as written; the tests of the card skip without a CUDA device. Every comparison
 is of the numbers' bits (a float compared as its integer bits)."""
+import threading
+
 import pytest
 import torch
 
@@ -128,7 +130,7 @@ def test_21_1_every_coding_pass_on_lanes_equals_v0_21_0_on_the_card(library):
             S.REFIT_GRAPHS, S.REFIT_LANES = graphs, lanes
             assert_same(run(S), want, (a, graphs, lanes))
     S.REFIT_GRAPHS, S.REFIT_LANES = True, 4
-    assert any(key[4] is not None for key in S._REFIT_GRAPHS)       # some replays ran on lanes
+    assert any(key[4][0] == "lane" for key in S._REFIT_GRAPHS)     # some replays ran on lanes
     assert not S._OPEN_PASS                                         # every pass closed
 
 
@@ -176,7 +178,7 @@ def test_21_1_raising_the_lanes_grows_their_streams(library):
     S.REFIT_LANES = 4
     assert same_codes(S.encode(v, p, 4), want)
     assert len(S._LANE_STREAMS[v.device]) == 4
-    assert any(key[4] == 2 for key in S._REFIT_GRAPHS)
+    assert ("lane", 2) in {key[4] for key in S._REFIT_GRAPHS}
 
 
 @card
@@ -228,3 +230,49 @@ def test_21_1_inside_another_capture_the_steps_run_as_written(library):
     torch.cuda.synchronize()
     assert not S._REFIT_GRAPHS
     assert same_codes(got, want)
+
+
+@card
+def test_21_1_one_host_caller_a_card_the_others_run_the_steps(library):
+    """The graphs and lanes of a card belong to the first host thread that uses them: two other threads coding at the
+    same time on streams of their own run the steps as written, while this thread replays its graphs, and all three
+    get v0.21.0's numbers; within one thread, two streams keep a graph each, never one graph's buffers."""
+    kinds = ("random", "close", "random", "close")
+    ins = [products(*rows_and_prototypes(30000, 16, 24, kind, 30 + i, "cuda")) for i, kind in enumerate(kinds)]
+    want = [before.codes(*x, 8, S.REFIT_STEPS) for x in ins]
+    S._codes(*ins[0], 8, S.REFIT_STEPS)                         # this thread now owns the card's graphs
+    torch.cuda.synchronize()
+    got, errors = {}, []
+
+    def other(j):
+        try:
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.default_stream())
+            with torch.cuda.stream(s):
+                outs = [S._codes(*ins[i], 8, S.REFIT_STEPS) for i in range(4)]
+            s.synchronize()
+            got[j] = outs
+        except Exception as exc:                                # reported below, not lost in the thread
+            errors.append(exc)
+
+    graphs_before = len(S._REFIT_GRAPHS)
+    threads = [threading.Thread(target=other, args=(j,)) for j in range(2)]
+    for t in threads:
+        t.start()
+    mine = [S._codes(*ins[i], 8, S.REFIT_STEPS) for i in range(4) for _ in range(3)]
+    for t in threads:
+        t.join()
+    torch.cuda.synchronize()
+    assert not errors, errors
+    assert all(same_codes(got[j][i], want[i]) for j in range(2) for i in range(4))
+    assert all(same_codes(mine[3 * i + r], want[i]) for i in range(4) for r in range(3))
+    assert len(S._REFIT_GRAPHS) == graphs_before                # the other threads captured nothing
+    known = set(S._REFIT_GRAPHS)
+    for s in (torch.cuda.Stream(), torch.cuda.Stream()):
+        s.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s):
+            r = S._codes(*ins[1], 8, S.REFIT_STEPS)
+        torch.cuda.current_stream().wait_stream(s)
+        assert same_codes(r, want[1])
+    new = [key for key in S._REFIT_GRAPHS if key not in known]
+    assert len(new) == 2 and all(key[4][0] == "stream" for key in new) and new[0][4] != new[1][4]

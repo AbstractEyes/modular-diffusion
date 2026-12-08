@@ -20,6 +20,7 @@ where a matrix is solved (``gram``); solves are float64 unless said.
 from __future__ import annotations
 
 import math
+import threading
 from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -248,12 +249,17 @@ def _refit(g: Tensor, b: Tensor, val: Tensor, step: Tensor, steps: int) -> Tenso
     (``_RefitGraph``): the same kernels in the same order on copies of the same inputs, so the same numbers, without
     a launch from the host for each kernel. Inside a coding pass (``encode``, ``encode_many``) the replay goes to the
     pass's next lane, a stream of its own, where it runs beside the pass's other refits, each on its own graph and
-    buffers; the pass waits for its lanes before it uses a result. Inside another capture, for no rows, and on any
-    other device, the steps run as written."""
-    if REFIT_GRAPHS and g.is_cuda and g.shape[0] > 0 and not torch.cuda.is_current_stream_capturing():
+    buffers; the pass waits for its lanes before it uses a result. Outside a pass the graph is kept for each stream, so
+    two streams never share a graph's buffers. A device's graphs and lanes belong to the first host thread that uses
+    them (``_mine``). Inside another capture, for no rows, on any other device, and on any other thread, the steps
+    run as written."""
+    if (REFIT_GRAPHS and g.is_cuda and g.shape[0] > 0 and not torch.cuda.is_current_stream_capturing()
+            and _mine(g.device)):
         lanes = _OPEN_PASS.get(g.device)
         lane = lanes.take() if lanes is not None else None
-        key = (tuple(g.shape), g.dtype, g.device, int(steps), None if lane is None else lane[0])
+        where = (("lane", lane[0]) if lane is not None
+                 else ("stream", torch.cuda.current_stream(g.device).cuda_stream))
+        key = (tuple(g.shape), g.dtype, g.device, int(steps), where)
         graph = _REFIT_GRAPHS.get(key)
         if graph is None:
             _make_room()
@@ -309,6 +315,8 @@ class _side_by_side:
                 and not torch.cuda.is_current_stream_capturing()):
             if self.dev.index is None:
                 self.dev = torch.device("cuda", torch.cuda.current_device())
+            if not _mine(self.dev):                         # another thread's pass: its refits run the steps
+                return self
             self.lanes = _OPEN_PASS.get(self.dev)
             if self.lanes is None:
                 self.lanes = _OPEN_PASS[self.dev] = _Lanes(self.dev)
@@ -327,6 +335,15 @@ class _side_by_side:
 
 _OPEN_PASS: Dict[torch.device, _Lanes] = {}
 _LANE_STREAMS: Dict[torch.device, list] = {}
+_OWNERS: Dict[torch.device, int] = {}
+
+
+def _mine(dev: torch.device) -> bool:
+    """Whether the calling host thread may use the graphs and lanes of ``dev``: the first thread that uses them owns
+    them (a graph's buffers and a pass's lanes are the state of one host caller); any other thread runs the steps as
+    written, with the same numbers, only slower. ``clear_refit_graphs`` releases the ownership."""
+    me = threading.get_ident()
+    return _OWNERS.setdefault(dev, me) == me
 
 
 def _refit_steps(g: Tensor, b: Tensor, val: Tensor, step: Tensor, steps: int) -> Tensor:
@@ -393,11 +410,12 @@ def _make_room() -> None:
 
 def clear_refit_graphs() -> int:
     """Releases every captured refit graph (their buffers and memory pools) once their devices have finished their
-    work; returns how many there were."""
+    work, and the devices' ownership (``_mine``); returns how many graphs there were."""
     n = len(_REFIT_GRAPHS)
     for dev in {key[2] for key in _REFIT_GRAPHS}:
         torch.cuda.synchronize(dev)
     _REFIT_GRAPHS.clear()
+    _OWNERS.clear()
     return n
 
 
