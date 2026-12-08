@@ -182,10 +182,11 @@ def encode(v: Tensor, p: Tensor, active: int, steps: int = REFIT_STEPS,
     pf = p.float()
     gpp = pf @ pf.T                                                # [K, K]
     idx_parts, val_parts = [], []
-    for s in range(0, max(1, v.shape[0]), int(chunk)):
-        i, x = _encode_rows(v[s:s + int(chunk)], pf, gpp, a, int(steps))
-        idx_parts.append(i)
-        val_parts.append(x)
+    with _side_by_side(v.device):                                  # the chunks' refits side by side (``_lanes``)
+        for s in range(0, max(1, v.shape[0]), int(chunk)):
+            i, x = _encode_rows(v[s:s + int(chunk)], pf, gpp, a, int(steps))
+            idx_parts.append(i)
+            val_parts.append(x)
     return torch.cat(idx_parts), torch.cat(val_parts)
 
 
@@ -202,10 +203,11 @@ def encode_many(v: Tensor, ps: Sequence[Tensor], active: int, steps: int = REFIT
     pall = torch.cat([p.float() for p in ps])
     gpps = [p.float() @ p.float().T for p in ps]
     parts: List[List[Tuple[Tensor, Tensor]]] = [[] for _ in ps]
-    for s in range(0, max(1, v.shape[0]), int(chunk)):
-        b = v[s:s + int(chunk)].float() @ pall.T
-        for j, g in enumerate(gpps):
-            parts[j].append(_codes(b[:, j * k:(j + 1) * k], g, a, int(steps)))
+    with _side_by_side(v.device):                                  # the refits side by side (``_lanes``)
+        for s in range(0, max(1, v.shape[0]), int(chunk)):
+            b = v[s:s + int(chunk)].float() @ pall.T
+            for j, g in enumerate(gpps):
+                parts[j].append(_codes(b[:, j * k:(j + 1) * k], g, a, int(steps)))
     return [(torch.cat([i for i, _ in pj]), torch.cat([x for _, x in pj])) for pj in parts]
 
 
@@ -231,6 +233,98 @@ def _codes(b_all: Tensor, gpp: Tensor, a: int, steps: int) -> Tuple[Tensor, Tens
         v2 = torch.where(both, x2, torch.where(first, torch.zeros_like(s2), s2))
         return idx, torch.stack([v1, v2], 1)
     step = 1.0 / g.abs().sum(2).amax(1).clamp_min(1e-12)           # [n]
+    return idx, _refit(g, b, val, step, int(steps))
+
+
+REFIT_GRAPHS = True     # on a CUDA device, replay the refit's steps from a CUDA graph (``_refit``)
+REFIT_LANES = 4         # the CUDA streams a coding pass runs its independent refits on, side by side (``_side_by_side``)
+
+
+def _refit(g: Tensor, b: Tensor, val: Tensor, step: Tensor, steps: int) -> Tensor:
+    """The refit of ``_codes`` (float32 [n, a]): ``steps`` steps of accelerated projected gradient from ``val`` on the
+    small Gram matrices ``g`` [n, a, a] and products ``b`` [n, a], step sizes ``step`` [n] (``_refit_steps``). On a CUDA
+    device, with ``REFIT_GRAPHS``, the steps are replayed from a CUDA graph captured once for each shape
+    (``_RefitGraph``): the same kernels in the same order on copies of the same inputs, so the same numbers, without
+    a launch from the host for each kernel. Inside a coding pass (``encode``, ``encode_many``) the replay goes to the
+    pass's next lane, a stream of its own, where it runs beside the pass's other refits, each on its own graph and
+    buffers; the pass waits for its lanes before it uses a result. Inside another capture, for no rows, and on any
+    other device, the steps run as written."""
+    if REFIT_GRAPHS and g.is_cuda and g.shape[0] > 0 and not torch.cuda.is_current_stream_capturing():
+        lanes = _OPEN_PASS.get(g.device)
+        lane = lanes.take() if lanes is not None else None
+        key = (tuple(g.shape), g.dtype, g.device, int(steps), None if lane is None else lane[0])
+        graph = _REFIT_GRAPHS.get(key)
+        if graph is None:
+            graph = _REFIT_GRAPHS[key] = _RefitGraph(g, b, val, step, int(steps))
+        if lane is None:
+            return graph(g, b, val, step)
+        here = torch.cuda.current_stream(g.device)
+        stream = lane[1]
+        stream.wait_stream(here)                            # the lane starts after the inputs are made
+        with torch.cuda.stream(stream):
+            out = graph(g, b, val, step)
+        for t in (g, b, val, step):                         # read on the lane: kept until the lane is done with them
+            t.record_stream(stream)
+        out.record_stream(here)                             # made on the lane, used by the pass after it waits
+        return out
+    return _refit_steps(g, b, val, step, int(steps))
+
+
+class _Lanes:
+    """The lanes of one coding pass on one device: ``REFIT_LANES`` streams taken in turn, and the ones it used."""
+
+    def __init__(self, dev: torch.device):
+        if dev not in _LANE_STREAMS:
+            _LANE_STREAMS[dev] = [torch.cuda.Stream(device=dev) for _ in range(max(1, int(REFIT_LANES)))]
+        self.streams = _LANE_STREAMS[dev][:max(1, int(REFIT_LANES))]
+        self.next = 0
+        self.used = set()
+
+    def take(self) -> Tuple[int, "torch.cuda.Stream"]:
+        i = self.next
+        self.next = (i + 1) % len(self.streams)
+        self.used.add(i)
+        return i, self.streams[i]
+
+
+class _side_by_side:
+    """A coding pass on ``dev``: inside it each refit replay goes to the next lane (``_refit``). On leaving any pass,
+    an inner one too, the current stream waits for every lane used so far, so whatever follows the pass sees every
+    result; the outermost pass closes the lanes. A pass on the processor, inside a capture, or without graphs or lanes
+    changes nothing."""
+
+    def __init__(self, dev):
+        self.dev = torch.device(dev)
+        self.lanes = None
+        self.outermost = False
+
+    def __enter__(self):
+        if (REFIT_GRAPHS and int(REFIT_LANES) > 1 and self.dev.type == "cuda"
+                and not torch.cuda.is_current_stream_capturing()):
+            if self.dev.index is None:
+                self.dev = torch.device("cuda", torch.cuda.current_device())
+            self.lanes = _OPEN_PASS.get(self.dev)
+            if self.lanes is None:
+                self.lanes = _OPEN_PASS[self.dev] = _Lanes(self.dev)
+                self.outermost = True
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        if self.lanes is not None:
+            here = torch.cuda.current_stream(self.dev)
+            for i in sorted(self.lanes.used):
+                here.wait_stream(self.lanes.streams[i])
+            if self.outermost:
+                del _OPEN_PASS[self.dev]
+        return False
+
+
+_OPEN_PASS: Dict[torch.device, _Lanes] = {}
+_LANE_STREAMS: Dict[torch.device, list] = {}
+
+
+def _refit_steps(g: Tensor, b: Tensor, val: Tensor, step: Tensor, steps: int) -> Tensor:
+    """The steps of the refit as v0.21.0 ran them inside ``_codes``, unchanged."""
     x = val.clone()
     z = x.clone()
     t = torch.ones(x.shape[0], 1, dtype=x.dtype, device=x.device)
@@ -243,7 +337,45 @@ def _codes(b_all: Tensor, gpp: Tensor, a: int, steps: int) -> Tuple[Tensor, Tens
         t_new = (1.0 + torch.sqrt(1.0 + 4.0 * t * t)) / 2.0
         z = x_new + ((t - 1.0) / t_new) * (x_new - x)
         x, t = x_new, t_new
-    return idx, x
+    return x
+
+
+class _RefitGraph:
+    """``_refit_steps`` captured once as a CUDA graph for one shape, dtype, device and number of steps. Its inputs are
+    contiguous buffers of the shapes ``_codes`` makes (the outputs of topk, gather and the Gram gather are contiguous,
+    so the eager steps run on the same layouts); a call copies the inputs in, replays the graph on the current stream
+    and returns a copy of the result (the next replay writes over the graph's own)."""
+
+    def __init__(self, g: Tensor, b: Tensor, val: Tensor, step: Tensor, steps: int):
+        dev = g.device
+        self.steps = int(steps)
+        self.inputs = tuple(torch.empty(t.shape, dtype=t.dtype, device=dev) for t in (g, b, val, step))
+        side = torch.cuda.Stream(device=dev)
+        side.wait_stream(torch.cuda.current_stream(dev))
+        with torch.cuda.stream(side):                       # the warm-up a capture needs (the library's handles)
+            for mine, given in zip(self.inputs, (g, b, val, step)):
+                mine.copy_(given)
+            _refit_steps(*self.inputs, self.steps)
+        torch.cuda.current_stream(dev).wait_stream(side)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.out = _refit_steps(*self.inputs, self.steps)
+
+    def __call__(self, g: Tensor, b: Tensor, val: Tensor, step: Tensor) -> Tensor:
+        for mine, given in zip(self.inputs, (g, b, val, step)):
+            mine.copy_(given)
+        self.graph.replay()
+        return self.out.clone()
+
+
+_REFIT_GRAPHS: Dict[tuple, _RefitGraph] = {}
+
+
+def clear_refit_graphs() -> int:
+    """Releases every captured refit graph (their buffers and memory pools); returns how many there were."""
+    n = len(_REFIT_GRAPHS)
+    _REFIT_GRAPHS.clear()
+    return n
 
 
 def decode(idx: Tensor, val: Tensor, p: Tensor, chunk: int = CODE_CHUNK) -> Tensor:
@@ -260,8 +392,16 @@ def dense_codes(idx: Tensor, val: Tensor, k: int) -> Tensor:
 
 
 def residual_energy(v: Tensor, p: Tensor, active: int, chunk: int = 65536) -> float:
-    """sum over rows of || v - decode(encode(v)) ||^2 (float64 sum)."""
+    """sum over rows of || v - decode(encode(v)) ||^2 (float64 sum): ``chunk`` rows at a time, each chunk's sum added
+    in order. When ``chunk`` is at most ``CODE_CHUNK`` (the default) every chunk is coded in one pass (``encode`` with
+    the same chunks, so the same calls, their refits side by side on a card); a larger chunk is coded on its own."""
     tot = 0.0
+    if 0 < int(chunk) <= CODE_CHUNK and v.shape[0] > 0:
+        idx, val = encode(v, p, active, chunk=int(chunk))
+        for s in range(0, v.shape[0], int(chunk)):
+            x = v[s:s + int(chunk)]
+            tot += float(((x - decode(idx[s:s + int(chunk)], val[s:s + int(chunk)], p)) ** 2).double().sum())
+        return tot
     for s in range(0, v.shape[0], chunk):
         x = v[s:s + chunk]
         idx, val = encode(x, p, active)
