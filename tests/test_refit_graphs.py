@@ -49,11 +49,11 @@ def products(v, p):
 @pytest.fixture
 def library():
     """The library's switches at their defaults, no graph kept before or after a test."""
-    was = (S.REFIT_GRAPHS, S.REFIT_LANES)
-    S.REFIT_GRAPHS, S.REFIT_LANES = True, 4
+    was = (S.REFIT_GRAPHS, S.REFIT_LANES, S.REFIT_GRAPH_MAX)
+    S.REFIT_GRAPHS, S.REFIT_LANES, S.REFIT_GRAPH_MAX = True, 4, 64
     S.clear_refit_graphs()
     yield S
-    S.REFIT_GRAPHS, S.REFIT_LANES = was
+    S.REFIT_GRAPHS, S.REFIT_LANES, S.REFIT_GRAPH_MAX = was
     S.clear_refit_graphs()
 
 
@@ -147,6 +147,36 @@ def test_21_1_each_call_gets_the_refit_of_its_own_inputs(library):
     assert same_bits(xa, before.codes(ba, ga, 8, S.REFIT_STEPS)[1])
     assert same_bits(xb, before.codes(bb, gb, 8, S.REFIT_STEPS)[1])
     assert not same_bits(xa, xb)
+
+
+@card
+def test_21_1_the_kept_graphs_are_capped_least_recently_used_first(library):
+    """Three shapes through a cache of two: the least recently used graph is released first, a hit counts as a use, and
+    a shape whose graph was released is captured again with the same numbers."""
+    S.REFIT_LANES, S.REFIT_GRAPH_MAX = 1, 2
+    ins = {n: products(*rows_and_prototypes(n, 16, 24, "random", 20 + n, "cuda")) for n in (1000, 2000, 3000)}
+    for n in (1000, 2000, 3000):
+        assert same_codes(S._codes(*ins[n], 4, S.REFIT_STEPS), before.codes(*ins[n], 4, S.REFIT_STEPS)), n
+    assert [key[0][0] for key in S._REFIT_GRAPHS] == [2000, 3000]
+    S._codes(*ins[2000], 4, S.REFIT_STEPS)
+    assert [key[0][0] for key in S._REFIT_GRAPHS] == [3000, 2000]
+    assert same_codes(S._codes(*ins[1000], 4, S.REFIT_STEPS), before.codes(*ins[1000], 4, S.REFIT_STEPS))
+    assert [key[0][0] for key in S._REFIT_GRAPHS] == [2000, 1000]
+
+
+@card
+def test_21_1_raising_the_lanes_grows_their_streams(library):
+    """Two lanes, then four: the device's streams grow to four, the third lane is used, the numbers are v0.21.0's."""
+    v, p = rows_and_prototypes(140000, 16, 24, "close", 21, "cuda")    # three chunks: three refits a pass
+    want = before.encode(v, p, 4)
+    S._LANE_STREAMS.clear()
+    S.REFIT_LANES = 2
+    assert same_codes(S.encode(v, p, 4), want)
+    assert len(S._LANE_STREAMS[v.device]) == 2
+    S.REFIT_LANES = 4
+    assert same_codes(S.encode(v, p, 4), want)
+    assert len(S._LANE_STREAMS[v.device]) == 4
+    assert any(key[4] == 2 for key in S._REFIT_GRAPHS)
 
 
 @card

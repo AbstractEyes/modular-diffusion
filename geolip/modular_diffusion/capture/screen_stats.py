@@ -20,6 +20,7 @@ where a matrix is solved (``gram``); solves are float64 unless said.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -255,7 +256,10 @@ def _refit(g: Tensor, b: Tensor, val: Tensor, step: Tensor, steps: int) -> Tenso
         key = (tuple(g.shape), g.dtype, g.device, int(steps), None if lane is None else lane[0])
         graph = _REFIT_GRAPHS.get(key)
         if graph is None:
+            _make_room()
             graph = _REFIT_GRAPHS[key] = _RefitGraph(g, b, val, step, int(steps))
+        else:
+            _REFIT_GRAPHS.move_to_end(key)                  # the most recently used is released last
         if lane is None:
             return graph(g, b, val, step)
         here = torch.cuda.current_stream(g.device)
@@ -274,9 +278,11 @@ class _Lanes:
     """The lanes of one coding pass on one device: ``REFIT_LANES`` streams taken in turn, and the ones it used."""
 
     def __init__(self, dev: torch.device):
-        if dev not in _LANE_STREAMS:
-            _LANE_STREAMS[dev] = [torch.cuda.Stream(device=dev) for _ in range(max(1, int(REFIT_LANES)))]
-        self.streams = _LANE_STREAMS[dev][:max(1, int(REFIT_LANES))]
+        want = max(1, int(REFIT_LANES))
+        have = _LANE_STREAMS.setdefault(dev, [])
+        while len(have) < want:                             # REFIT_LANES may have been raised since the last pass
+            have.append(torch.cuda.Stream(device=dev))
+        self.streams = have[:want]
         self.next = 0
         self.used = set()
 
@@ -349,17 +355,21 @@ class _RefitGraph:
     def __init__(self, g: Tensor, b: Tensor, val: Tensor, step: Tensor, steps: int):
         dev = g.device
         self.steps = int(steps)
-        self.inputs = tuple(torch.empty(t.shape, dtype=t.dtype, device=dev) for t in (g, b, val, step))
-        side = torch.cuda.Stream(device=dev)
-        side.wait_stream(torch.cuda.current_stream(dev))
-        with torch.cuda.stream(side):                       # the warm-up a capture needs (the library's handles)
-            for mine, given in zip(self.inputs, (g, b, val, step)):
-                mine.copy_(given)
-            _refit_steps(*self.inputs, self.steps)
-        torch.cuda.current_stream(dev).wait_stream(side)
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):
-            self.out = _refit_steps(*self.inputs, self.steps)
+        with torch.cuda.device(dev):                        # made and captured on the inputs' own device
+            self.inputs = tuple(torch.empty(t.shape, dtype=t.dtype, device=dev) for t in (g, b, val, step))
+            here = torch.cuda.current_stream(dev)
+            side = torch.cuda.Stream(device=dev)
+            side.wait_stream(here)
+            for given in (g, b, val, step):                 # read on the side stream: kept until it is done with them
+                given.record_stream(side)
+            with torch.cuda.stream(side):                   # the warm-up a capture needs (the library's handles)
+                for mine, given in zip(self.inputs, (g, b, val, step)):
+                    mine.copy_(given)
+                _refit_steps(*self.inputs, self.steps)
+            here.wait_stream(side)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self.out = _refit_steps(*self.inputs, self.steps)
 
     def __call__(self, g: Tensor, b: Tensor, val: Tensor, step: Tensor) -> Tensor:
         for mine, given in zip(self.inputs, (g, b, val, step)):
@@ -368,12 +378,25 @@ class _RefitGraph:
         return self.out.clone()
 
 
-_REFIT_GRAPHS: Dict[tuple, _RefitGraph] = {}
+REFIT_GRAPH_MAX = 64    # the most refit graphs kept at once; the least recently used is released first (``_make_room``)
+_REFIT_GRAPHS: "OrderedDict[tuple, _RefitGraph]" = OrderedDict()
+
+
+def _make_room() -> None:
+    """Before a new capture, while ``REFIT_GRAPH_MAX`` or more graphs are kept: each graph to be released is released
+    only after its device has finished its work (so no replay of it is still running), least recently used first."""
+    while len(_REFIT_GRAPHS) >= max(1, int(REFIT_GRAPH_MAX)):
+        key = next(iter(_REFIT_GRAPHS))
+        torch.cuda.synchronize(key[2])
+        del _REFIT_GRAPHS[key]
 
 
 def clear_refit_graphs() -> int:
-    """Releases every captured refit graph (their buffers and memory pools); returns how many there were."""
+    """Releases every captured refit graph (their buffers and memory pools) once their devices have finished their
+    work; returns how many there were."""
     n = len(_REFIT_GRAPHS)
+    for dev in {key[2] for key in _REFIT_GRAPHS}:
+        torch.cuda.synchronize(dev)
     _REFIT_GRAPHS.clear()
     return n
 
